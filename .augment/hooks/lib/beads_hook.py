@@ -60,6 +60,7 @@ BD_VALUE_FLAGS = {
     "--database",
     "--actor",
     "--dolt-auto-commit",
+    "--format",
     "--mem-profile",
 }
 BD_BOOL_FLAGS = {
@@ -81,12 +82,17 @@ WRAPPER_VALUE_FLAGS: dict[str, set[str]] = {
     "exec": {"-a"},
     "nice": {"-n"},
     "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U"},
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
 }
-WRAPPER_COMMANDS = {"env", "command", "exec", "nohup", "time", "nice", "sudo"}
+WRAPPER_COMMANDS = {"env", "command", "exec", "nohup", "time", "nice", "sudo", "timeout"}
 SHELL_COMMANDS = {"sh", "bash", "zsh", "dash"}
 CONTROL_KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "{", "!", "coproc"}
 
 SHELL_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$", re.DOTALL)
+POS_PARAM_RE = re.compile(r"\$(?:\{([1-9][0-9]*|[@*])\}|([1-9]|[@*]))")
+
+MAX_GUARD_DEPTH = 16
+MAX_RECURSIVE_CALLS = 32
 
 PREFIX_COMPOUND_KEYWORDS = frozenset(
     {"if", "then", "elif", "else", "while", "until", "do", "{", "!", "coproc", "time"}
@@ -106,6 +112,12 @@ BD_MIGRATE_BLOCK_MESSAGE = (
     "'BD_ALLOW_MIGRATE', 'BD_ALLOW_REMOTE_MIGRATE') are one-way and require "
     "explicit operator consent. Stop and ask the user to back up the store "
     "and run the migration manually."
+)
+
+BD_GUARD_LIMIT_BLOCK_MESSAGE = (
+    "beads: command nesting exceeded guard analysis limits and could not be verified safe "
+    "against 'bd edit' or unconsented schema migrations. Simplify the command or ask the "
+    "operator to run it manually."
 )
 
 
@@ -762,24 +774,39 @@ class _GuardEnvState:
     exported_migrate_vars: set[str]
     shell_migrate_vars: set[str]
     marked_for_export: set[str]
-    readonly_migrate_vars: set[str] = field(default_factory=set)
+    may_readonly_vars: set[str] = field(default_factory=set)
+    must_readonly_vars: set[str] = field(default_factory=set)
     allexport: bool = False
     functions: dict[str, frozenset[tuple[ShellItem, ...]]] = field(default_factory=dict)
     exported_functions: set[str] = field(default_factory=set)
+    may_readonly_funcs: set[str] = field(default_factory=set)
+    must_readonly_funcs: set[str] = field(default_factory=set)
     may_local_vars: set[str] = field(default_factory=set)
     must_local_vars: set[str] = field(default_factory=set)
+    # Explicit `declare -g` / `typeset -g` global updates inside a function frame.
+    global_exported_vars: set[str] = field(default_factory=set)
+    global_shell_vars: set[str] = field(default_factory=set)
+    global_marked_vars: set[str] = field(default_factory=set)
+    global_may_readonly_vars: set[str] = field(default_factory=set)
 
     def copy(self) -> _GuardEnvState:
         return _GuardEnvState(
             exported_migrate_vars=set(self.exported_migrate_vars),
             shell_migrate_vars=set(self.shell_migrate_vars),
             marked_for_export=set(self.marked_for_export),
-            readonly_migrate_vars=set(self.readonly_migrate_vars),
+            may_readonly_vars=set(self.may_readonly_vars),
+            must_readonly_vars=set(self.must_readonly_vars),
             allexport=self.allexport,
             functions=dict(self.functions),
             exported_functions=set(self.exported_functions),
+            may_readonly_funcs=set(self.may_readonly_funcs),
+            must_readonly_funcs=set(self.must_readonly_funcs),
             may_local_vars=set(self.may_local_vars),
             must_local_vars=set(self.must_local_vars),
+            global_exported_vars=set(self.global_exported_vars),
+            global_shell_vars=set(self.global_shell_vars),
+            global_marked_vars=set(self.global_marked_vars),
+            global_may_readonly_vars=set(self.global_may_readonly_vars),
         )
 
     def join(self, other: _GuardEnvState) -> _GuardEnvState:
@@ -792,13 +819,125 @@ class _GuardEnvState:
             exported_migrate_vars=self.exported_migrate_vars | other.exported_migrate_vars,
             shell_migrate_vars=self.shell_migrate_vars | other.shell_migrate_vars,
             marked_for_export=self.marked_for_export | other.marked_for_export,
-            readonly_migrate_vars=self.readonly_migrate_vars | other.readonly_migrate_vars,
+            may_readonly_vars=self.may_readonly_vars | other.may_readonly_vars,
+            must_readonly_vars=self.must_readonly_vars & other.must_readonly_vars,
             allexport=self.allexport or other.allexport,
             functions=merged_funcs,
             exported_functions=self.exported_functions | other.exported_functions,
+            may_readonly_funcs=self.may_readonly_funcs | other.may_readonly_funcs,
+            must_readonly_funcs=self.must_readonly_funcs & other.must_readonly_funcs,
             may_local_vars=self.may_local_vars | other.may_local_vars,
             must_local_vars=self.must_local_vars & other.must_local_vars,
+            global_exported_vars=self.global_exported_vars | other.global_exported_vars,
+            global_shell_vars=self.global_shell_vars | other.global_shell_vars,
+            global_marked_vars=self.global_marked_vars | other.global_marked_vars,
+            global_may_readonly_vars=self.global_may_readonly_vars | other.global_may_readonly_vars,
         )
+
+    def signature(self, pos_args: tuple[str, ...]) -> tuple[Any, ...]:
+        return (
+            frozenset(self.exported_migrate_vars),
+            frozenset(self.shell_migrate_vars),
+            frozenset(self.marked_for_export),
+            frozenset(self.may_readonly_vars),
+            frozenset(self.must_readonly_vars),
+            self.allexport,
+            pos_args,
+        )
+
+
+def _expand_positional_tokens(tokens: list[Token], pos_args: tuple[str, ...]) -> list[Token]:
+    """Expand literal positional parameters (`$@`, `$*`, `$1`..`$9`) in tokens."""
+    if not tokens:
+        return tokens
+    expanded: list[Token] = []
+    for tok in tokens:
+        if tok.is_redir or tok.single_quoted_dollar or "$" not in tok.text:
+            expanded.append(tok)
+            continue
+        if tok.text in {"$@", "${@}"}:
+            for arg in pos_args:
+                expanded.append(Token(arg, quoted=tok.quoted))
+            continue
+        if tok.text in {"$*", "${*}"}:
+            if tok.quoted:
+                expanded.append(Token(" ".join(pos_args), quoted=True))
+            else:
+                for arg in pos_args:
+                    expanded.append(Token(arg, quoted=False))
+            continue
+        if POS_PARAM_RE.search(tok.text):
+
+            def _sub(match: re.Match[str]) -> str:
+                key = match.group(1) or match.group(2)
+                if key in {"@", "*"}:
+                    return " ".join(pos_args)
+                num = int(key)
+                return pos_args[num - 1] if 1 <= num <= len(pos_args) else ""
+
+            new_text = POS_PARAM_RE.sub(_sub, tok.text)
+            expanded.append(
+                Token(
+                    new_text,
+                    quoted=tok.quoted,
+                    is_redir=tok.is_redir,
+                    assign_prefix_unquoted=tok.assign_prefix_unquoted,
+                    single_quoted_dollar=tok.single_quoted_dollar,
+                    substitutions=tok.substitutions,
+                )
+            )
+            continue
+        expanded.append(tok)
+    return expanded
+
+
+def _extract_static_stdout(item: ShellItem) -> str | None:
+    """Extract statically known stdout text from a literal `echo`/`printf` segment."""
+    if not isinstance(item, ShellSegment) or not item.tokens or item.substitutions:
+        return None
+    toks = list(item.tokens)
+    idx = 0
+    while idx < len(toks):
+        if toks[idx].is_redir:
+            idx += 2
+            continue
+        if toks[idx].assign_prefix_unquoted:
+            idx += 1
+            continue
+        break
+    if idx >= len(toks):
+        return None
+    cmd = os.path.basename(toks[idx].text)
+    args = [t for t in toks[idx + 1 :] if not t.is_redir]
+    if cmd == "echo":
+        j = 0
+        while j < len(args) and args[j].text in {"-n", "-e", "-E", "-ne", "-en"}:
+            j += 1
+        return " ".join(t.text for t in args[j:])
+    if cmd == "printf":
+        j = 0
+        if j < len(args) and args[j].text == "--":
+            j += 1
+        if j >= len(args):
+            return None
+        fmt = args[j].text
+        rest = [t.text for t in args[j + 1 :]]
+        if not rest:
+            return fmt.replace("\\n", "\n")
+        if fmt in {"%s", "%s\\n", "%s\n"}:
+            return "\n".join(rest)
+        if "%s" in fmt:
+            out_parts: list[str] = []
+            ri = 0
+            while ri < len(rest):
+                piece = fmt
+                while "%s" in piece:
+                    val = rest[ri] if ri < len(rest) else ""
+                    piece = piece.replace("%s", val, 1)
+                    ri += 1
+                out_parts.append(piece.replace("\\n", "\n"))
+            return "".join(out_parts)
+    return None
 
 
 def _join_opt(
@@ -900,8 +1039,9 @@ def _restore_frame_locals(
     caller: _GuardEnvState,
     exit_state: _GuardEnvState,
     prefix_shadowed: set[str],
+    caller_in_function: bool = False,
 ) -> _GuardEnvState:
-    """Restore function-local and prefix-shadowed vars onto `exit_state`."""
+    """Restore function-local and prefix-shadowed vars while keeping `declare -g` writes."""
     out = exit_state.copy()
     may_restore = exit_state.may_local_vars | prefix_shadowed
     must_restore = exit_state.must_local_vars | prefix_shadowed
@@ -911,7 +1051,8 @@ def _restore_frame_locals(
                 "exported_migrate_vars",
                 "shell_migrate_vars",
                 "marked_for_export",
-                "readonly_migrate_vars",
+                "may_readonly_vars",
+                "must_readonly_vars",
             ):
                 dst: set[str] = getattr(out, attr)
                 if name in getattr(caller, attr):
@@ -923,12 +1064,33 @@ def _restore_frame_locals(
                 "exported_migrate_vars",
                 "shell_migrate_vars",
                 "marked_for_export",
-                "readonly_migrate_vars",
+                "may_readonly_vars",
             ):
                 if name in getattr(caller, attr):
                     getattr(out, attr).add(name)
+            if name not in caller.must_readonly_vars:
+                out.must_readonly_vars.discard(name)
+
+    # Apply explicit `declare -g` / `typeset -g` global mutations on top of restored state.
+    out.exported_migrate_vars |= exit_state.global_exported_vars
+    out.shell_migrate_vars |= exit_state.global_shell_vars
+    out.marked_for_export |= exit_state.global_marked_vars
+    out.may_readonly_vars |= exit_state.global_may_readonly_vars
+
     out.may_local_vars = set(caller.may_local_vars)
     out.must_local_vars = set(caller.must_local_vars)
+    if caller_in_function:
+        out.global_exported_vars = caller.global_exported_vars | exit_state.global_exported_vars
+        out.global_shell_vars = caller.global_shell_vars | exit_state.global_shell_vars
+        out.global_marked_vars = caller.global_marked_vars | exit_state.global_marked_vars
+        out.global_may_readonly_vars = (
+            caller.global_may_readonly_vars | exit_state.global_may_readonly_vars
+        )
+    else:
+        out.global_exported_vars = set()
+        out.global_shell_vars = set()
+        out.global_marked_vars = set()
+        out.global_may_readonly_vars = set()
     return out
 
 
@@ -941,29 +1103,46 @@ def _apply_var_assignment(
     force_export: bool = False,
     unexport: bool = False,
     mark_readonly: bool = False,
+    is_global_in_func: bool = False,
 ) -> None:
     if name not in MIGRATE_CONSENT_ENV_VARS:
         return
-    if name in state.readonly_migrate_vars:
+    if name in state.must_readonly_vars:
         return
     has_value = (val != "") or (append and name in state.shell_migrate_vars)
     if has_value:
         state.shell_migrate_vars.add(name)
         if unexport:
-            state.marked_for_export.discard(name)
-            state.exported_migrate_vars.discard(name)
+            if name not in state.may_readonly_vars:
+                state.marked_for_export.discard(name)
+                state.exported_migrate_vars.discard(name)
         elif force_export or state.allexport or name in state.marked_for_export:
             state.marked_for_export.add(name)
             state.exported_migrate_vars.add(name)
+        if is_global_in_func:
+            state.global_shell_vars.add(name)
+            if not unexport and (
+                force_export or state.allexport or name in state.marked_for_export
+            ):
+                state.global_marked_vars.add(name)
+                state.global_exported_vars.add(name)
     else:
-        state.shell_migrate_vars.discard(name)
-        state.exported_migrate_vars.discard(name)
-        if unexport:
-            state.marked_for_export.discard(name)
+        if name not in state.may_readonly_vars:
+            state.shell_migrate_vars.discard(name)
+            state.exported_migrate_vars.discard(name)
+            if unexport:
+                state.marked_for_export.discard(name)
+            elif force_export or state.allexport:
+                state.marked_for_export.add(name)
         elif force_export or state.allexport:
             state.marked_for_export.add(name)
+        if is_global_in_func and not unexport and (force_export or state.allexport):
+            state.global_marked_vars.add(name)
     if mark_readonly:
-        state.readonly_migrate_vars.add(name)
+        state.may_readonly_vars.add(name)
+        state.must_readonly_vars.add(name)
+        if is_global_in_func:
+            state.global_may_readonly_vars.add(name)
 
 
 def _update_env_builtin(
@@ -971,7 +1150,7 @@ def _update_env_builtin(
     args: list[Token],
     state: _GuardEnvState,
     prefix_assigns: dict[str, bool] | None = None,
-    in_function: bool = False,
+    allow_local_decl: bool = False,
 ) -> None:
     """Update tracked shell/export/readonly migration vars for env builtins."""
     k = 0
@@ -1015,6 +1194,7 @@ def _update_env_builtin(
 
     if cmd_name == "unset":
         is_func = False
+        is_var = False
         while k < n:
             tok = args[k]
             if tok.is_redir:
@@ -1026,6 +1206,8 @@ def _update_env_builtin(
             if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
                 if "f" in tok.text[1:]:
                     is_func = True
+                if "v" in tok.text[1:]:
+                    is_var = True
                 k += 1
                 continue
             if tok.text.startswith("--"):
@@ -1038,15 +1220,27 @@ def _update_env_builtin(
                 k += 2
                 continue
             if is_func:
-                state.functions.pop(tok.text, None)
-                state.exported_functions.discard(tok.text)
-            elif (
-                tok.text in MIGRATE_CONSENT_ENV_VARS
-                and tok.text not in state.readonly_migrate_vars
-            ):
-                state.shell_migrate_vars.discard(tok.text)
-                state.exported_migrate_vars.discard(tok.text)
-                state.marked_for_export.discard(tok.text)
+                if tok.text in state.must_readonly_funcs:
+                    pass
+                elif tok.text in state.may_readonly_funcs:
+                    if tok.text in state.functions:
+                        state.functions[tok.text] = state.functions[tok.text] | frozenset({()})
+                else:
+                    state.functions.pop(tok.text, None)
+                    state.exported_functions.discard(tok.text)
+            else:
+                if (
+                    tok.text in MIGRATE_CONSENT_ENV_VARS
+                    and tok.text not in state.may_readonly_vars
+                ):
+                    state.shell_migrate_vars.discard(tok.text)
+                    state.exported_migrate_vars.discard(tok.text)
+                    state.marked_for_export.discard(tok.text)
+                if not is_var and tok.text in state.functions:
+                    # Plain `unset name` removes a function when no variable exists;
+                    # retain the absent-function path unless definitely readonly.
+                    if tok.text not in state.must_readonly_funcs:
+                        state.functions[tok.text] = state.functions[tok.text] | frozenset({()})
             k += 1
         return
 
@@ -1070,6 +1264,14 @@ def _update_env_builtin(
                 continue
             break
         if is_func:
+            while k < n:
+                tok = args[k]
+                if tok.is_redir:
+                    k += 2
+                    continue
+                state.may_readonly_funcs.add(tok.text)
+                state.must_readonly_funcs.add(tok.text)
+                k += 1
             return
         while k < n:
             tok = args[k]
@@ -1087,12 +1289,13 @@ def _update_env_builtin(
                 if (
                     prefix_assigns
                     and tok.text in prefix_assigns
-                    and tok.text not in state.readonly_migrate_vars
+                    and tok.text not in state.must_readonly_vars
                 ):
                     _apply_var_assignment(
                         state, tok.text, "1" if prefix_assigns[tok.text] else ""
                     )
-                state.readonly_migrate_vars.add(tok.text)
+                state.may_readonly_vars.add(tok.text)
+                state.must_readonly_vars.add(tok.text)
             k += 1
         return
 
@@ -1125,7 +1328,8 @@ def _update_env_builtin(
                     k += 2
                     continue
                 if unexport:
-                    state.exported_functions.discard(tok.text)
+                    if tok.text not in state.may_readonly_funcs:
+                        state.exported_functions.discard(tok.text)
                 else:
                     state.exported_functions.add(tok.text)
                 k += 1
@@ -1151,7 +1355,7 @@ def _update_env_builtin(
                 )
             elif tok.text in MIGRATE_CONSENT_ENV_VARS:
                 if unexport:
-                    if tok.text not in state.readonly_migrate_vars:
+                    if tok.text not in state.may_readonly_vars:
                         state.marked_for_export.discard(tok.text)
                         state.exported_migrate_vars.discard(tok.text)
                 else:
@@ -1159,12 +1363,12 @@ def _update_env_builtin(
                     if (
                         prefix_assigns
                         and tok.text in prefix_assigns
-                        and tok.text not in state.readonly_migrate_vars
+                        and tok.text not in state.must_readonly_vars
                     ):
                         if prefix_assigns[tok.text]:
                             state.shell_migrate_vars.add(tok.text)
                             state.exported_migrate_vars.add(tok.text)
-                        else:
+                        elif tok.text not in state.may_readonly_vars:
                             state.shell_migrate_vars.discard(tok.text)
                             state.exported_migrate_vars.discard(tok.text)
                     elif tok.text in state.shell_migrate_vars:
@@ -1173,7 +1377,7 @@ def _update_env_builtin(
         return
 
     if cmd_name in {"declare", "typeset", "local"}:
-        if cmd_name == "local" and not in_function:
+        if cmd_name == "local" and not allow_local_decl:
             return
         exporting = False
         unexport = False
@@ -1217,12 +1421,17 @@ def _update_env_builtin(
                     k += 2
                     continue
                 if unexport:
-                    state.exported_functions.discard(tok.text)
+                    if tok.text not in state.may_readonly_funcs:
+                        state.exported_functions.discard(tok.text)
                 elif exporting:
                     state.exported_functions.add(tok.text)
+                if mark_readonly:
+                    state.may_readonly_funcs.add(tok.text)
+                    state.must_readonly_funcs.add(tok.text)
                 k += 1
             return
-        is_local_decl = (cmd_name == "local") or (in_function and not is_global)
+        is_local_decl = (cmd_name == "local") or (allow_local_decl and not is_global)
+        is_global_in_func = allow_local_decl and is_global
         while k < n:
             tok = args[k]
             if tok.is_redir:
@@ -1233,7 +1442,7 @@ def _update_env_builtin(
                 name, op, val = m.group(1), m.group(2), m.group(3)
                 is_append = op == "+="
                 if is_local_decl and name in MIGRATE_CONSENT_ENV_VARS:
-                    if name not in state.readonly_migrate_vars:
+                    if name not in state.may_readonly_vars:
                         # Bash local bindings inherit `marked_for_export` from the
                         # enclosing scope; only an explicit unexport clears it.
                         if name not in state.may_local_vars and not is_append:
@@ -1251,10 +1460,11 @@ def _update_env_builtin(
                     force_export=exporting,
                     unexport=unexport,
                     mark_readonly=mark_readonly,
+                    is_global_in_func=is_global_in_func,
                 )
             elif tok.text in MIGRATE_CONSENT_ENV_VARS:
                 name = tok.text
-                if is_local_decl and name not in state.readonly_migrate_vars:
+                if is_local_decl and name not in state.may_readonly_vars:
                     # Bare `local VAR` / `declare VAR` leaves the shell variable
                     # unset, but Bash preserves the inherited export attribute and
                     # child-environment value until overwritten or explicitly unset.
@@ -1263,26 +1473,36 @@ def _update_env_builtin(
                     state.may_local_vars.add(name)
                     state.must_local_vars.add(name)
                 if unexport:
-                    if name not in state.readonly_migrate_vars:
+                    if name not in state.may_readonly_vars:
                         state.marked_for_export.discard(name)
                         state.exported_migrate_vars.discard(name)
                 elif exporting:
                     state.marked_for_export.add(name)
+                    if is_global_in_func:
+                        state.global_marked_vars.add(name)
                     if (
                         prefix_assigns
                         and name in prefix_assigns
-                        and name not in state.readonly_migrate_vars
+                        and name not in state.must_readonly_vars
                     ):
                         if prefix_assigns[name]:
                             state.shell_migrate_vars.add(name)
                             state.exported_migrate_vars.add(name)
-                        else:
+                            if is_global_in_func:
+                                state.global_shell_vars.add(name)
+                                state.global_exported_vars.add(name)
+                        elif name not in state.may_readonly_vars:
                             state.shell_migrate_vars.discard(name)
                             state.exported_migrate_vars.discard(name)
                     elif name in state.shell_migrate_vars:
                         state.exported_migrate_vars.add(name)
+                        if is_global_in_func:
+                            state.global_exported_vars.add(name)
                 if mark_readonly:
-                    state.readonly_migrate_vars.add(name)
+                    state.may_readonly_vars.add(name)
+                    state.must_readonly_vars.add(name)
+                    if is_global_in_func:
+                        state.global_may_readonly_vars.add(name)
             k += 1
 
 
@@ -1290,11 +1510,18 @@ def _segment_guard_reason(
     tokens: list[Token],
     state: _GuardEnvState,
     depth: int = 0,
-    call_stack: frozenset[str] = frozenset(),
-    in_function: bool = False,
-) -> tuple[str | None, bool]:
-    """Evaluate a simple command segment; return `(block_reason, did_return)`."""
-    toks = list(tokens)
+    call_stack: frozenset[tuple[str, Any]] = frozenset(),
+    allow_local_decl: bool = False,
+    allow_return: bool = False,
+    loop_depth: int = 0,
+    positional_args: tuple[str, ...] = (),
+    heredoc_bodies: tuple[str, ...] = (),
+    piped_stdin: str | None = None,
+    skip_function_name: str | None = None,
+    eval_sink: _GuardFlowEvaluator | None = None,
+) -> tuple[str | None, tuple[str, int] | None]:
+    """Evaluate a simple command segment; return `(block_reason, control_flow)`."""
+    toks = _expand_positional_tokens(list(tokens), positional_args)
     idx = 0
     leading_assigns: list[tuple[str, bool, str]] = []
     prefix_assigns: dict[str, bool] = {}
@@ -1340,7 +1567,7 @@ def _segment_guard_reason(
                 is_append = op == "+="
                 leading_assigns.append((name, is_append, val))
                 if name in MIGRATE_CONSENT_ENV_VARS:
-                    if name not in state.readonly_migrate_vars:
+                    if name not in state.must_readonly_vars:
                         has_val = val != "" or (
                             is_append
                             and (
@@ -1352,53 +1579,116 @@ def _segment_guard_reason(
                         prefix_assigns[name] = has_val
                         if has_val:
                             cmd_migrate_vars.add(name)
-                        else:
+                        elif name not in state.may_readonly_vars:
                             cmd_migrate_vars.discard(name)
             idx += 1
             continue
 
         # Resolve known shell functions BEFORE builtins and wrappers (unless bypassed
-        # by `command`, `builtin`, `env`, etc., or already active in `call_stack`).
+        # by `command`, `builtin`, `env`, etc., or on the absent-function fallback path).
         if (
             not saw_wrapper
+            and tok.text != skip_function_name
             and tok.text in state.functions
-            and tok.text not in call_stack
         ):
             fn_name = tok.text
-            bodies = state.functions[fn_name]
+            fn_args: list[str] = []
+            ak = idx + 1
+            while ak < len(toks):
+                if toks[ak].is_redir:
+                    ak += 2
+                    continue
+                fn_args.append(toks[ak].text)
+                ak += 1
+            fn_pos_args = tuple(fn_args)
+
             caller_snapshot = state.copy()
             call_state = state.copy()
             call_state.may_local_vars = set()
             call_state.must_local_vars = set()
+            call_state.global_exported_vars = set()
+            call_state.global_shell_vars = set()
+            call_state.global_marked_vars = set()
+            call_state.global_may_readonly_vars = set()
             prefix_shadowed = set(prefix_assigns.keys())
             for name, has_val in prefix_assigns.items():
-                if name not in call_state.readonly_migrate_vars:
+                if name not in call_state.must_readonly_vars:
                     if has_val:
                         call_state.shell_migrate_vars.add(name)
                         call_state.exported_migrate_vars.add(name)
                         call_state.marked_for_export.add(name)
-                    else:
+                    elif name not in call_state.may_readonly_vars:
                         call_state.shell_migrate_vars.discard(name)
                         call_state.exported_migrate_vars.discard(name)
 
+            call_key = (fn_name, call_state.signature(fn_pos_args))
+            if call_key in call_stack:
+                return None, None
+            if len(call_stack) >= MAX_RECURSIVE_CALLS:
+                return BD_GUARD_LIMIT_BLOCK_MESSAGE, None
+
+            bodies = state.functions[fn_name]
             exit_states: list[_GuardEnvState] = []
-            next_stack = call_stack | {fn_name}
+            fallback_cf: tuple[str, int] | None = None
+            all_paths_transferred = True
+            next_stack = call_stack | {call_key}
             for body in bodies:
                 if not body:
-                    exit_states.append(caller_snapshot.copy())
+                    # Absent-function branch: evaluate normal builtin/wrapper/executable lookup.
+                    fb_state = caller_snapshot.copy()
+                    fb_reason, fb_cf = _segment_guard_reason(
+                        toks,
+                        fb_state,
+                        depth=depth,
+                        call_stack=call_stack,
+                        allow_local_decl=allow_local_decl,
+                        allow_return=allow_return,
+                        loop_depth=loop_depth,
+                        positional_args=positional_args,
+                        heredoc_bodies=heredoc_bodies,
+                        piped_stdin=piped_stdin,
+                        skip_function_name=fn_name,
+                        eval_sink=eval_sink,
+                    )
+                    if fb_reason is not None:
+                        return fb_reason, None
+                    if fb_cf is not None:
+                        fallback_cf = fb_cf
+                        if eval_sink is not None:
+                            if fb_cf[0] == "return":
+                                eval_sink.returned_states.append(fb_state.copy())
+                            elif fb_cf[0] == "break":
+                                eval_sink.break_events.append((fb_cf[1], fb_state.copy()))
+                            elif fb_cf[0] == "continue":
+                                eval_sink.continue_events.append((fb_cf[1], fb_state.copy()))
+                    else:
+                        all_paths_transferred = False
+                        exit_states.append(fb_state)
                     continue
+                all_paths_transferred = False
                 sub_eval = _GuardFlowEvaluator(
-                    list(body), depth=depth, call_stack=next_stack, in_function=True
+                    list(body),
+                    depth=depth,
+                    call_stack=next_stack,
+                    allow_local_decl=True,
+                    allow_return=True,
+                    loop_depth=0,
+                    positional_args=fn_pos_args,
                 )
                 reason, fallthrough = sub_eval.eval_list(call_state.copy())
                 if reason is not None:
-                    return reason, False
+                    return reason, None
                 body_exits = list(sub_eval.returned_states)
                 if fallthrough is not None:
                     body_exits.append(fallthrough)
                 for ex in body_exits:
                     exit_states.append(
-                        _restore_frame_locals(caller_snapshot, ex, prefix_shadowed)
+                        _restore_frame_locals(
+                            caller_snapshot,
+                            ex,
+                            prefix_shadowed,
+                            caller_in_function=allow_local_decl,
+                        )
                     )
 
             if exit_states:
@@ -1408,13 +1698,22 @@ def _segment_guard_reason(
                 state.exported_migrate_vars = merged.exported_migrate_vars
                 state.shell_migrate_vars = merged.shell_migrate_vars
                 state.marked_for_export = merged.marked_for_export
-                state.readonly_migrate_vars = merged.readonly_migrate_vars
+                state.may_readonly_vars = merged.may_readonly_vars
+                state.must_readonly_vars = merged.must_readonly_vars
                 state.allexport = merged.allexport
                 state.functions = merged.functions
                 state.exported_functions = merged.exported_functions
+                state.may_readonly_funcs = merged.may_readonly_funcs
+                state.must_readonly_funcs = merged.must_readonly_funcs
                 state.may_local_vars = merged.may_local_vars
                 state.must_local_vars = merged.must_local_vars
-            return None, False
+                state.global_exported_vars = merged.global_exported_vars
+                state.global_shell_vars = merged.global_shell_vars
+                state.global_marked_vars = merged.global_marked_vars
+                state.global_may_readonly_vars = merged.global_may_readonly_vars
+            if all_paths_transferred and fallback_cf is not None:
+                return None, fallback_cf
+            return None, None
 
         base = os.path.basename(tok.text)
         if tok.text == "builtin":
@@ -1453,6 +1752,22 @@ def _segment_guard_reason(
                     cmd_query_only = True
                     idx += 1
                     continue
+                if base == "timeout":
+                    if w.text in {"--help", "--version"}:
+                        cmd_query_only = True
+                        idx += 1
+                        continue
+                    if w.text in val_flags:
+                        idx += 2
+                        continue
+                    if (
+                        w.text.startswith("--kill-after=")
+                        or w.text.startswith("--signal=")
+                        or (w.text.startswith("-") and len(w.text) > 1)
+                    ):
+                        idx += 1
+                        continue
+                    break
                 if base == "env":
                     if not options_done:
                         if w.text in {"-i", "--ignore-environment", "-"}:
@@ -1487,7 +1802,9 @@ def _segment_guard_reason(
                             else:
                                 s_val = w.text[2:]
                                 consume = 1
-                            if s_val is not None and s_expansions < 2 and depth < MAX_SUBST_DEPTH:
+                            if s_val is not None:
+                                if s_expansions >= 4 or depth >= MAX_GUARD_DEPTH:
+                                    return BD_GUARD_LIMIT_BLOCK_MESSAGE, None
                                 s_expansions += 1
                                 s_toks = _split_env_s(s_val)
                                 toks[idx : idx + consume] = s_toks
@@ -1555,14 +1872,98 @@ def _segment_guard_reason(
                     continue
                 break
             if cmd_query_only:
-                return None, False
+                return None, None
+            if base == "timeout":
+                # Consume the required DURATION positional operand before the command.
+                while idx < len(toks) and toks[idx].is_redir:
+                    idx += 2
+                if idx < len(toks):
+                    idx += 1
             continue
 
-        if not saw_external_wrapper and tok.text == "return" and in_function:
+        if not saw_external_wrapper and tok.text == "return" and allow_return:
             if not saw_wrapper and leading_assigns:
                 for name, is_append, val in leading_assigns:
                     _apply_var_assignment(state, name, val, append=is_append)
-            return None, True
+            return None, ("return", 0)
+
+        if not saw_external_wrapper and tok.text in {"break", "continue"} and loop_depth > 0:
+            if not saw_wrapper and leading_assigns:
+                for name, is_append, val in leading_assigns:
+                    _apply_var_assignment(state, name, val, append=is_append)
+            level = 1
+            bk = idx + 1
+            while bk < len(toks) and toks[bk].is_redir:
+                bk += 2
+            if bk < len(toks) and toks[bk].text == "--":
+                bk += 1
+            if bk < len(toks):
+                try:
+                    parsed_lvl = int(toks[bk].text)
+                    if parsed_lvl >= 1:
+                        level = min(parsed_lvl, loop_depth)
+                except ValueError:
+                    pass
+            return None, (tok.text, level)
+
+        if not saw_external_wrapper and tok.text == "eval":
+            if not saw_wrapper and leading_assigns:
+                for name, is_append, val in leading_assigns:
+                    _apply_var_assignment(state, name, val, append=is_append)
+            eval_args: list[str] = []
+            ek = idx + 1
+            while ek < len(toks) and toks[ek].is_redir:
+                ek += 2
+            if ek < len(toks) and toks[ek].text == "--":
+                ek += 1
+            while ek < len(toks):
+                if toks[ek].is_redir:
+                    ek += 2
+                    continue
+                eval_args.append(toks[ek].text)
+                ek += 1
+            eval_script = " ".join(eval_args)
+            if not eval_script.strip():
+                return None, None
+            if depth >= MAX_GUARD_DEPTH:
+                return BD_GUARD_LIMIT_BLOCK_MESSAGE, None
+            eval_items = _normalize_shell_items(tokenize_shell_units(eval_script))
+            sub_eval = _GuardFlowEvaluator(
+                eval_items,
+                depth=depth + 1,
+                call_stack=call_stack,
+                allow_local_decl=allow_local_decl,
+                allow_return=allow_return,
+                loop_depth=loop_depth,
+                positional_args=positional_args,
+            )
+            reason, fallthrough = sub_eval.eval_list(state.copy())
+            if reason is not None:
+                return reason, None
+            if eval_sink is not None:
+                eval_sink.returned_states.extend(sub_eval.returned_states)
+                eval_sink.break_events.extend(sub_eval.break_events)
+                eval_sink.continue_events.extend(sub_eval.continue_events)
+            if fallthrough is None:
+                # `eval` definitely returned/broke/continued — signal unreachable fallthrough.
+                return None, ("eval_terminated", 0)
+            state.exported_migrate_vars = fallthrough.exported_migrate_vars
+            state.shell_migrate_vars = fallthrough.shell_migrate_vars
+            state.marked_for_export = fallthrough.marked_for_export
+            state.may_readonly_vars = fallthrough.may_readonly_vars
+            state.must_readonly_vars = fallthrough.must_readonly_vars
+            state.allexport = fallthrough.allexport
+            state.functions = fallthrough.functions
+            state.exported_functions = fallthrough.exported_functions
+            state.may_readonly_funcs = fallthrough.may_readonly_funcs
+            state.must_readonly_funcs = fallthrough.must_readonly_funcs
+            state.may_local_vars = fallthrough.may_local_vars
+            state.must_local_vars = fallthrough.must_local_vars
+            state.global_exported_vars = fallthrough.global_exported_vars
+            state.global_shell_vars = fallthrough.global_shell_vars
+            state.global_marked_vars = fallthrough.global_marked_vars
+            state.global_may_readonly_vars = fallthrough.global_may_readonly_vars
+            return None, None
 
         if not saw_external_wrapper and tok.text in {
             "export",
@@ -1580,26 +1981,33 @@ def _segment_guard_reason(
             ):
                 for name, is_append, val in leading_assigns:
                     _apply_var_assignment(state, name, val, append=is_append)
-                _update_env_builtin(tok.text, toks[idx + 1 :], state, in_function=in_function)
+                _update_env_builtin(
+                    tok.text, toks[idx + 1 :], state, allow_local_decl=allow_local_decl
+                )
             else:
                 _update_env_builtin(
                     tok.text,
                     toks[idx + 1 :],
                     state,
                     prefix_assigns=prefix_assigns,
-                    in_function=in_function,
+                    allow_local_decl=allow_local_decl,
                 )
-            return None, False
+            return None, None
 
-        if base in SHELL_COMMANDS and depth < MAX_SUBST_DEPTH:
+        if base in SHELL_COMMANDS:
             # Check for `bash -c "bd ..."` (including combined flags like `-lc`, `-ac`,
-            # or options after `-c` like `bash -c -a "..."`).
+            # options after `-c` like `bash -c -a "..."`, and `-c` positional args)
+            # as well as statically known stdin scripts (`<<EOF`, `<<<`, piped `echo`/`printf`).
             saw_c = False
+            saw_s = False
             shell_allexport = False
+            herestrings: list[str] = []
             j = idx + 1
             while j < len(toks):
                 arg = toks[j]
                 if arg.is_redir:
+                    if arg.text.endswith("<<<") and j + 1 < len(toks):
+                        herestrings.append(toks[j + 1].text)
                     j += 2
                     continue
                 if arg.text == "--":
@@ -1624,6 +2032,8 @@ def _segment_guard_reason(
                     enabling = arg.text.startswith("-")
                     if enabling and "c" in arg.text[1:]:
                         saw_c = True
+                    if enabling and "s" in arg.text[1:]:
+                        saw_s = True
                     if "a" in arg.text[1:]:
                         shell_allexport = enabling
                     if arg.text.endswith(("o", "O")):
@@ -1641,22 +2051,67 @@ def _segment_guard_reason(
                     j += 1
                     continue
                 break
-            if saw_c:
-                while j < len(toks) and toks[j].is_redir:
+
+            # Collect any remaining non-redir operands and trailing `<<<` herestrings.
+            operands: list[str] = []
+            while j < len(toks):
+                if toks[j].is_redir:
+                    if toks[j].text.endswith("<<<") and j + 1 < len(toks):
+                        herestrings.append(toks[j + 1].text)
                     j += 2
-                if j < len(toks):
-                    child_funcs = cmd_exported_funcs if base in {"bash", "sh"} else None
+                    continue
+                operands.append(toks[j].text)
+                j += 1
+
+            child_funcs = cmd_exported_funcs if base in {"bash", "sh"} else None
+
+            if saw_c:
+                if operands:
+                    if depth >= MAX_GUARD_DEPTH:
+                        return BD_GUARD_LIMIT_BLOCK_MESSAGE, None
+                    script = operands[0]
+                    # `bash -c <script> <arg0> <arg1> <arg2> ...`
+                    child_pos = tuple(operands[2:]) if len(operands) >= 2 else ()
                     return (
                         guard_block_reason(
-                            toks[j].text,
+                            script,
                             depth=depth + 1,
                             inherited_migrate_vars=frozenset(cmd_migrate_vars),
                             initial_allexport=shell_allexport,
                             inherited_functions=child_funcs,
+                            positional_args=child_pos,
                         ),
-                        False,
+                        None,
                     )
-            return None, False
+                return None, None
+
+            # No `-c`: if reading stdin (`bash`, `bash -s args...`), inspect statically
+            # known stdin scripts (`<<<`, heredoc bodies, or literal piped stdout).
+            if saw_s or not operands:
+                stdin_scripts: list[str] = []
+                if herestrings:
+                    stdin_scripts.extend(herestrings)
+                if heredoc_bodies:
+                    stdin_scripts.extend(heredoc_bodies)
+                if piped_stdin and not herestrings and not heredoc_bodies:
+                    stdin_scripts.append(piped_stdin)
+                stdin_pos = tuple(operands) if saw_s else ()
+                for script in stdin_scripts:
+                    if not script.strip():
+                        continue
+                    if depth >= MAX_GUARD_DEPTH:
+                        return BD_GUARD_LIMIT_BLOCK_MESSAGE, None
+                    reason = guard_block_reason(
+                        script,
+                        depth=depth + 1,
+                        inherited_migrate_vars=frozenset(cmd_migrate_vars),
+                        initial_allexport=shell_allexport,
+                        inherited_functions=child_funcs,
+                        positional_args=stdin_pos,
+                    )
+                    if reason is not None:
+                        return reason, None
+            return None, None
 
         break
 
@@ -1664,13 +2119,13 @@ def _segment_guard_reason(
         if not saw_wrapper and leading_assigns:
             for name, is_append, val in leading_assigns:
                 _apply_var_assignment(state, name, val, append=is_append)
-        return None, False
+        return None, None
 
     if os.path.basename(toks[idx].text) != "bd":
-        return None, False
+        return None, None
 
     if cmd_migrate_vars:
-        return BD_MIGRATE_BLOCK_MESSAGE, False
+        return BD_MIGRATE_BLOCK_MESSAGE, None
 
     # Walk past `bd` global flags (and interspersed redirections) to find the subcommand.
     idx += 1
@@ -1680,7 +2135,7 @@ def _segment_guard_reason(
             idx += 2
             continue
         if tok.text in {"-h", "--help"}:
-            return None, False
+            return None, None
         if tok.text == "--":
             idx += 1
             break
@@ -1699,7 +2154,7 @@ def _segment_guard_reason(
         break
 
     if idx >= len(toks):
-        return None, False
+        return None, None
 
     subcmd = toks[idx].text
     rest = toks[idx + 1 :]
@@ -1715,12 +2170,12 @@ def _segment_guard_reason(
             if tok.text == "--":
                 break
             if tok.text in {"-h", "--help"}:
-                return None, False
+                return None, None
             if tok.text in BD_VALUE_FLAGS:
                 k += 2
                 continue
             k += 1
-        return BD_EDIT_BLOCK_MESSAGE, False
+        return BD_EDIT_BLOCK_MESSAGE, None
 
     if subcmd == "migrate":
         saw_help = False
@@ -1758,17 +2213,18 @@ def _segment_guard_reason(
                 first_pos = tok.text
             k += 1
         if saw_help:
-            return None, False
+            return None, None
         if first_pos == "schema" or saw_force:
-            return BD_MIGRATE_BLOCK_MESSAGE, False
-        return None, False
+            return BD_MIGRATE_BLOCK_MESSAGE, None
+        return None, None
 
-    return None, False
+    return None, None
 
 
 def _normalize_shell_items(items: list[ShellItem]) -> list[ShellItem]:
     """Peel leading unquoted compound keywords from segments into `ShellOp` markers."""
     out: list[ShellItem] = []
+    compound_after_coproc = {"{", "if", "while", "until", "for", "case"}
     for item in items:
         if isinstance(item, ShellOp):
             out.append(item)
@@ -1776,6 +2232,7 @@ def _normalize_shell_items(items: list[ShellItem]) -> list[ShellItem]:
         toks = list(item.tokens)
         subs = item.substitutions
         hd_subs = item.heredoc_substitutions
+        hd_bodies = item.heredoc_bodies
         while toks and not toks[0].quoted:
             kw = toks[0].text
             if kw == "function" and len(toks) >= 2:
@@ -1790,6 +2247,18 @@ def _normalize_shell_items(items: list[ShellItem]) -> list[ShellItem]:
                 if toks and not toks[0].quoted and toks[0].text == "--":
                     toks = toks[1:]
                 continue
+            if kw == "coproc":
+                out.append(ShellOp("coproc"))
+                toks = toks[1:]
+                # Named coprocess: `coproc NAME { ...; }` / `coproc NAME if ... fi`
+                if (
+                    len(toks) >= 2
+                    and not toks[0].quoted
+                    and not toks[1].quoted
+                    and toks[1].text in compound_after_coproc
+                ):
+                    toks = toks[1:]
+                continue
             if kw in PREFIX_COMPOUND_KEYWORDS:
                 out.append(ShellOp(kw))
                 toks = toks[1:]
@@ -1801,15 +2270,16 @@ def _normalize_shell_items(items: list[ShellItem]) -> list[ShellItem]:
             if kw in HEADER_COMPOUND_KEYWORDS:
                 out.append(ShellOp(kw))
                 toks = toks[1:]
-                if toks or subs or hd_subs:
-                    out.append(ShellSegment(tuple(toks), subs, hd_subs))
+                if toks or subs or hd_subs or hd_bodies:
+                    out.append(ShellSegment(tuple(toks), subs, hd_subs, hd_bodies))
                 toks = []
                 subs = ()
                 hd_subs = ()
+                hd_bodies = ()
                 break
             break
-        if toks or subs or hd_subs:
-            out.append(ShellSegment(tuple(toks), subs, hd_subs))
+        if toks or subs or hd_subs or hd_bodies:
+            out.append(ShellSegment(tuple(toks), subs, hd_subs, hd_bodies))
     return out
 
 
@@ -1857,14 +2327,22 @@ class _GuardFlowEvaluator:
         self,
         items: list[ShellItem],
         depth: int,
-        call_stack: frozenset[str] = frozenset(),
-        in_function: bool = False,
+        call_stack: frozenset[tuple[str, Any]] = frozenset(),
+        allow_local_decl: bool = False,
+        allow_return: bool = False,
+        loop_depth: int = 0,
+        positional_args: tuple[str, ...] = (),
     ) -> None:
         self.items = items
         self.depth = depth
         self.call_stack = call_stack
-        self.in_function = in_function
+        self.allow_local_decl = allow_local_decl
+        self.allow_return = allow_return
+        self.loop_depth = loop_depth
+        self.positional_args = positional_args
         self.returned_states: list[_GuardEnvState] = []
+        self.break_events: list[tuple[int, _GuardEnvState]] = []
+        self.continue_events: list[tuple[int, _GuardEnvState]] = []
         self.pos = 0
 
     def _peek(self) -> ShellItem | None:
@@ -1881,12 +2359,17 @@ class _GuardFlowEvaluator:
             self.pos += 1
 
     def _eval_subs(self, subs: tuple[str, ...], state: _GuardEnvState) -> str | None:
-        if self.depth >= MAX_SUBST_DEPTH:
-            return None
         for sub in subs:
             if sub.strip():
+                if self.depth >= MAX_GUARD_DEPTH:
+                    return BD_GUARD_LIMIT_BLOCK_MESSAGE
                 reason = _eval_command_string(
-                    sub, state.copy(), depth=self.depth + 1, call_stack=self.call_stack
+                    sub,
+                    state.copy(),
+                    depth=self.depth + 1,
+                    call_stack=self.call_stack,
+                    allow_local_decl=self.allow_local_decl,
+                    positional_args=self.positional_args,
                 )
                 if reason is not None:
                     return reason
@@ -1969,6 +2452,18 @@ class _GuardFlowEvaluator:
             self._skip_newlines()
             self._capture_compound_body()
 
+    def _define_function(
+        self, state: _GuardEnvState, fn_name: str, body: tuple[ShellItem, ...]
+    ) -> None:
+        if fn_name in state.must_readonly_funcs:
+            return
+        if fn_name in state.may_readonly_funcs:
+            state.functions[fn_name] = state.functions.get(fn_name, frozenset({()})) | frozenset(
+                {body}
+            )
+            return
+        state.functions[fn_name] = frozenset({body})
+
     def eval_list(
         self, state: _GuardEnvState, stop_ops: frozenset[str] = frozenset()
     ) -> tuple[str | None, _GuardEnvState | None]:
@@ -1986,12 +2481,16 @@ class _GuardFlowEvaluator:
                 break
             start_pos = self.pos
             ret_mark = len(self.returned_states)
+            brk_mark = len(self.break_events)
+            cnt_mark = len(self.continue_events)
             reason, out_state = self._eval_and_or(cur)
             if reason is not None:
                 return reason, cur
             if self._peek_op() == "&":
-                # Background job runs in a subshell; discard its state mutations and returns.
+                # Background job runs in a subshell; discard its mutations and control transfers.
                 del self.returned_states[ret_mark:]
+                del self.break_events[brk_mark:]
+                del self.continue_events[cnt_mark:]
                 self.pos += 1
             else:
                 cur = out_state
@@ -2042,8 +2541,20 @@ class _GuardFlowEvaluator:
             self._skip_newlines()
 
         if is_coproc:
-            saved_in_fn = self.in_function
-            self.in_function = False
+            # Handle `coproc NAME ( ... )` where `(` was split into its own `ShellOp`.
+            cur_item = self._peek()
+            if (
+                isinstance(cur_item, ShellSegment)
+                and len(cur_item.tokens) == 1
+                and not cur_item.substitutions
+                and self.pos + 1 < len(self.items)
+                and self.items[self.pos + 1] == ShellOp("(")
+            ):
+                self.pos += 1
+            saved_ret = self.allow_return
+            saved_loop = self.loop_depth
+            self.allow_return = False
+            self.loop_depth = 0
             try:
                 reason, _ = self._eval_command(state.copy())
                 if reason is not None:
@@ -2055,36 +2566,51 @@ class _GuardFlowEvaluator:
                     if reason is not None:
                         return reason, state
             finally:
-                self.in_function = saved_in_fn
+                self.allow_return = saved_ret
+                self.loop_depth = saved_loop
             return None, state
 
         ret_mark = len(self.returned_states)
+        brk_mark = len(self.break_events)
+        cnt_mark = len(self.continue_events)
+        stage_item = self._peek()
         reason, first_state = self._eval_command(state.copy())
         if reason is not None:
             return reason, state
         if self._peek_op() != "|":
             return None, first_state
 
-        # Multi-stage pipeline: stages run in subshells on bash/sh, so a `return`
-        # inside a stage does not return from the enclosing function.
+        # Multi-stage pipeline: stages run in subshells on bash/sh, so `return`/
+        # `break`/`continue` inside a stage do not transfer control in the parent,
+        # while `allow_local_decl` remains preserved.
         del self.returned_states[ret_mark:]
-        saved_in_fn = self.in_function
-        self.in_function = False
+        del self.break_events[brk_mark:]
+        del self.continue_events[cnt_mark:]
+        saved_ret = self.allow_return
+        saved_loop = self.loop_depth
+        self.allow_return = False
+        self.loop_depth = 0
         last_state: _GuardEnvState | None = first_state
+        piped_stdin = _extract_static_stdout(stage_item) if stage_item is not None else None
         try:
             while self._peek_op() == "|":
                 self.pos += 1
                 self._skip_newlines()
-                reason, stage_state = self._eval_command(state.copy())
+                next_item = self._peek()
+                reason, stage_state = self._eval_command(state.copy(), piped_stdin=piped_stdin)
                 if reason is not None:
                     return reason, state
                 last_state = stage_state
+                piped_stdin = _extract_static_stdout(next_item) if next_item is not None else None
         finally:
-            self.in_function = saved_in_fn
+            self.allow_return = saved_ret
+            self.loop_depth = saved_loop
         # Never clear parent state, but keep additions from last stage (zsh / lastpipe).
         return None, (state.join(last_state) if last_state is not None else state)
 
-    def _eval_command(self, state: _GuardEnvState) -> tuple[str | None, _GuardEnvState | None]:
+    def _eval_command(
+        self, state: _GuardEnvState, piped_stdin: str | None = None
+    ) -> tuple[str | None, _GuardEnvState | None]:
         self._skip_newlines()
         item = self._peek()
         if item is None:
@@ -2095,12 +2621,15 @@ class _GuardFlowEvaluator:
             if op == "(":
                 self.pos += 1
                 entry = state.copy()
-                saved_in_fn = self.in_function
-                self.in_function = False
+                saved_ret = self.allow_return
+                saved_loop = self.loop_depth
+                self.allow_return = False
+                self.loop_depth = 0
                 try:
                     reason, _ = self.eval_list(entry.copy(), stop_ops=frozenset({")"}))
                 finally:
-                    self.in_function = saved_in_fn
+                    self.allow_return = saved_ret
+                    self.loop_depth = saved_loop
                 if reason is not None:
                     return reason, state
                 if self._peek_op() == ")":
@@ -2186,38 +2715,64 @@ class _GuardFlowEvaluator:
                     redir_reason = self._consume_trailing_redirs(entry)
                     return redir_reason, None
                 loop_state = after_cond.copy()
+                loop_exits: list[_GuardEnvState] = [after_cond.copy()]
                 if self._peek_op() == "do":
                     self.pos += 1
                     body_start = self.pos
                     loop_end = body_start
-                    for _ in range(16):
-                        self.pos = body_start
-                        reason, body_out = self.eval_list(
-                            loop_state.copy(), stop_ops=frozenset({"done"})
-                        )
-                        if reason is not None:
-                            return reason, state
-                        loop_end = self.pos
-                        if body_out is None:
-                            break
-                        after_body = loop_state.join(body_out)
-                        self.pos = cond_start
-                        reason, cond_out = self.eval_list(
-                            after_body.copy(), stop_ops=frozenset({"do", "done"})
-                        )
-                        if reason is not None:
-                            return reason, state
-                        next_state = (
-                            after_body.join(cond_out) if cond_out is not None else after_body
-                        )
-                        if next_state == loop_state:
-                            break
-                        loop_state = next_state
+                    self.loop_depth += 1
+                    try:
+                        for _ in range(16):
+                            self.pos = body_start
+                            brk_mark = len(self.break_events)
+                            cnt_mark = len(self.continue_events)
+                            reason, body_out = self.eval_list(
+                                loop_state.copy(), stop_ops=frozenset({"done"})
+                            )
+                            if reason is not None:
+                                return reason, state
+                            loop_end = self.pos
+                            new_brks = self.break_events[brk_mark:]
+                            del self.break_events[brk_mark:]
+                            new_cnts = self.continue_events[cnt_mark:]
+                            del self.continue_events[cnt_mark:]
+                            iter_next: _GuardEnvState | None = body_out
+                            for lvl, st in new_brks:
+                                if lvl <= 1:
+                                    loop_exits.append(st)
+                                else:
+                                    self.break_events.append((lvl - 1, st))
+                            for lvl, st in new_cnts:
+                                if lvl <= 1:
+                                    iter_next = _join_opt(iter_next, st)
+                                else:
+                                    self.continue_events.append((lvl - 1, st))
+                            if iter_next is None:
+                                break
+                            after_body = loop_state.join(iter_next)
+                            self.pos = cond_start
+                            reason, cond_out = self.eval_list(
+                                after_body.copy(), stop_ops=frozenset({"do", "done"})
+                            )
+                            if reason is not None:
+                                return reason, state
+                            next_state = (
+                                after_body.join(cond_out) if cond_out is not None else after_body
+                            )
+                            loop_exits.append(next_state)
+                            if next_state == loop_state:
+                                break
+                            loop_state = next_state
+                    finally:
+                        self.loop_depth -= 1
                     self.pos = loop_end
                 if self._peek_op() == "done":
                     self.pos += 1
+                final_out = loop_exits[0]
+                for ex in loop_exits[1:]:
+                    final_out = final_out.join(ex)
                 redir_reason = self._consume_trailing_redirs(entry)
-                return redir_reason, loop_state
+                return redir_reason, final_out
 
             if op == "for":
                 self.pos += 1
@@ -2258,33 +2813,60 @@ class _GuardFlowEvaluator:
                     body_end = body_start
                     if has_in and not word_tokens:
                         ret_mark = len(self.returned_states)
+                        brk_mark = len(self.break_events)
+                        cnt_mark = len(self.continue_events)
                         reason, _ = self.eval_list(
                             entry.copy(), stop_ops=frozenset({"done"})
                         )
                         del self.returned_states[ret_mark:]
+                        del self.break_events[brk_mark:]
+                        del self.continue_events[cnt_mark:]
                         if reason is not None:
                             return reason, state
                         body_end = self.pos
                     else:
                         loop_state = apply_for_var(entry)
-                        fell_through = False
-                        for _ in range(16):
-                            self.pos = body_start
-                            reason, body_out = self.eval_list(
-                                loop_state.copy(), stop_ops=frozenset({"done"})
-                            )
-                            if reason is not None:
-                                return reason, state
-                            body_end = self.pos
-                            if body_out is None:
-                                break
-                            fell_through = True
-                            next_iter = apply_for_var(body_out)
-                            next_state = loop_state.join(body_out).join(next_iter)
-                            if next_state == loop_state:
-                                break
-                            loop_state = next_state
-                        out = entry.join(loop_state) if fell_through else entry.copy()
+                        loop_exits_for: list[_GuardEnvState] = [entry.copy()]
+                        self.loop_depth += 1
+                        try:
+                            for _ in range(16):
+                                self.pos = body_start
+                                brk_mark = len(self.break_events)
+                                cnt_mark = len(self.continue_events)
+                                reason, body_out = self.eval_list(
+                                    loop_state.copy(), stop_ops=frozenset({"done"})
+                                )
+                                if reason is not None:
+                                    return reason, state
+                                body_end = self.pos
+                                new_brks = self.break_events[brk_mark:]
+                                del self.break_events[brk_mark:]
+                                new_cnts = self.continue_events[cnt_mark:]
+                                del self.continue_events[cnt_mark:]
+                                iter_next = body_out
+                                for lvl, st in new_brks:
+                                    if lvl <= 1:
+                                        loop_exits_for.append(st)
+                                    else:
+                                        self.break_events.append((lvl - 1, st))
+                                for lvl, st in new_cnts:
+                                    if lvl <= 1:
+                                        iter_next = _join_opt(iter_next, st)
+                                    else:
+                                        self.continue_events.append((lvl - 1, st))
+                                if iter_next is None:
+                                    break
+                                loop_exits_for.append(iter_next)
+                                next_iter = apply_for_var(iter_next)
+                                next_state = loop_state.join(iter_next).join(next_iter)
+                                if next_state == loop_state:
+                                    break
+                                loop_state = next_state
+                        finally:
+                            self.loop_depth -= 1
+                        out = loop_exits_for[0]
+                        for ex in loop_exits_for[1:]:
+                            out = out.join(ex)
                     self.pos = body_end
                 if self._peek_op() == "done":
                     self.pos += 1
@@ -2295,6 +2877,7 @@ class _GuardFlowEvaluator:
                 self.pos += 1
                 entry = state.copy()
                 out = entry.copy()
+                arm_in = entry.copy()
                 if self.pos < len(self.items) and isinstance(self.items[self.pos], ShellSegment):
                     hdr_seg = self.items[self.pos]
                     self.pos += 1
@@ -2306,20 +2889,25 @@ class _GuardFlowEvaluator:
                         pat = self.items[self.pos]
                         self.pos += 1
                         if isinstance(pat, ShellSegment):
-                            reason = self._eval_subs(pat.substitutions, entry)
+                            reason = self._eval_subs(pat.substitutions, arm_in)
                             if reason is not None:
                                 return reason, state
                     if self._peek_op() == ")":
                         self.pos += 1
                         reason, arm_out = self.eval_list(
-                            entry.copy(), stop_ops=frozenset({";;", "esac"})
+                            arm_in.copy(), stop_ops=frozenset({";;", ";&", ";;&", "esac"})
                         )
                         if reason is not None:
                             return reason, state
                         if arm_out is not None:
                             out = out.join(arm_out)
-                        if self._peek_op() == ";;":
+                        term = self._peek_op()
+                        if term == ";;":
                             self.pos += 1
+                            arm_in = entry.copy()
+                        elif term in {";&", ";;&"}:
+                            self.pos += 1
+                            arm_in = arm_in.join(arm_out) if arm_out is not None else entry.copy()
                     else:
                         break
                 if self._peek_op() == "esac":
@@ -2344,7 +2932,7 @@ class _GuardFlowEvaluator:
             fn_name = seg.tokens[0].text
             self.pos += 2
             body = self._capture_compound_body()
-            state.functions[fn_name] = frozenset({body})
+            self._define_function(state, fn_name, body)
             return None, state
 
         if (
@@ -2361,19 +2949,20 @@ class _GuardFlowEvaluator:
             ):
                 self.pos += 2
             body = self._capture_compound_body()
-            state.functions[fn_name] = frozenset({body})
+            self._define_function(state, fn_name, body)
             return None, state
 
         # Assignment-only command: apply assignments left-to-right, evaluating each
         # assignment's substitutions against the state produced by earlier ones.
         if seg.tokens and _is_assignment_only_segment(seg.tokens):
+            expanded_assigns = _expand_positional_tokens(list(seg.tokens), self.positional_args)
             redir_subs: list[str] = []
             k = 0
-            while k < len(seg.tokens):
-                tok = seg.tokens[k]
+            while k < len(expanded_assigns):
+                tok = expanded_assigns[k]
                 if tok.is_redir:
-                    if k + 1 < len(seg.tokens):
-                        redir_subs.extend(seg.tokens[k + 1].substitutions)
+                    if k + 1 < len(expanded_assigns):
+                        redir_subs.extend(expanded_assigns[k + 1].substitutions)
                     k += 2
                     continue
                 reason = self._eval_subs(tok.substitutions, state)
@@ -2391,23 +2980,75 @@ class _GuardFlowEvaluator:
                 return reason, state
             return None, state
 
-        reason = self._eval_subs(seg.substitutions, state)
+        # Command with a command word: ordinary argument & redirection substitutions
+        # expand BEFORE prefix assignments; prefix-assignment substitutions then
+        # expand left-to-right in a temporary command environment.
+        prefix_tokens: list[Token] = []
+        other_subs: list[str] = []
+        k = 0
+        in_prefix = True
+        while k < len(seg.tokens):
+            tok = seg.tokens[k]
+            if tok.is_redir:
+                if k + 1 < len(seg.tokens):
+                    other_subs.extend(seg.tokens[k + 1].substitutions)
+                k += 2
+                continue
+            if in_prefix and tok.assign_prefix_unquoted:
+                prefix_tokens.append(tok)
+                k += 1
+                continue
+            in_prefix = False
+            other_subs.extend(tok.substitutions)
+            k += 1
+        other_subs.extend(seg.heredoc_substitutions)
+
+        reason = self._eval_subs(tuple(other_subs), state)
         if reason is not None:
             return reason, state
 
+        if prefix_tokens:
+            prefix_env = state.copy()
+            for ptok in prefix_tokens:
+                reason = self._eval_subs(ptok.substitutions, prefix_env)
+                if reason is not None:
+                    return reason, state
+                m = SHELL_ASSIGN_RE.match(ptok.text)
+                if m:
+                    name, op, val = m.group(1), m.group(2), m.group(3)
+                    _apply_var_assignment(
+                        prefix_env, name, val, append=(op == "+="), force_export=True
+                    )
+
         if seg.tokens:
-            reason, did_return = _segment_guard_reason(
+            reason, control_flow = _segment_guard_reason(
                 list(seg.tokens),
                 state,
                 depth=self.depth,
                 call_stack=self.call_stack,
-                in_function=self.in_function,
+                allow_local_decl=self.allow_local_decl,
+                allow_return=self.allow_return,
+                loop_depth=self.loop_depth,
+                positional_args=self.positional_args,
+                heredoc_bodies=seg.heredoc_bodies,
+                piped_stdin=piped_stdin,
+                eval_sink=self,
             )
             if reason is not None:
                 return reason, state
-            if did_return:
-                self.returned_states.append(state.copy())
-                return None, None
+            if control_flow is not None:
+                cf_kind, cf_level = control_flow
+                if cf_kind == "return":
+                    self.returned_states.append(state.copy())
+                    return None, None
+                if cf_kind == "break":
+                    self.break_events.append((cf_level, state.copy()))
+                    return None, None
+                if cf_kind == "continue":
+                    self.continue_events.append((cf_level, state.copy()))
+                    return None, None
+                if cf_kind == "eval_terminated":
+                    return None, None
         return None, state
 
 
@@ -2415,12 +3056,22 @@ def _eval_command_string(
     command: str,
     initial_state: _GuardEnvState,
     depth: int = 0,
-    call_stack: frozenset[str] = frozenset(),
+    call_stack: frozenset[tuple[str, Any]] = frozenset(),
+    allow_local_decl: bool = False,
+    positional_args: tuple[str, ...] = (),
 ) -> str | None:
     if not command or not command.strip():
         return None
     items = _normalize_shell_items(tokenize_shell_units(command))
-    evaluator = _GuardFlowEvaluator(items, depth=depth, call_stack=call_stack)
+    evaluator = _GuardFlowEvaluator(
+        items,
+        depth=depth,
+        call_stack=call_stack,
+        allow_local_decl=allow_local_decl,
+        allow_return=False,
+        loop_depth=0,
+        positional_args=positional_args,
+    )
     reason, _ = evaluator.eval_list(initial_state)
     return reason
 
@@ -2431,6 +3082,7 @@ def guard_block_reason(
     inherited_migrate_vars: frozenset[str] = frozenset(),
     initial_allexport: bool = False,
     inherited_functions: dict[str, frozenset[tuple[ShellItem, ...]]] | None = None,
+    positional_args: tuple[str, ...] = (),
 ) -> str | None:
     if not command or not command.strip():
         return None
@@ -2443,7 +3095,12 @@ def guard_block_reason(
         functions=funcs,
         exported_functions=set(funcs.keys()),
     )
-    return _eval_command_string(command, state, depth=depth)
+    try:
+        return _eval_command_string(
+            command, state, depth=depth, positional_args=positional_args
+        )
+    except RecursionError:
+        return BD_GUARD_LIMIT_BLOCK_MESSAGE
 
 
 def contains_interactive_bd_edit(command: str, depth: int = 0) -> bool:

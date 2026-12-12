@@ -574,6 +574,7 @@ class TestGuardHook(HookTestBase):
         'env "EDITOR=vim" bd edit abh-1',
         "env FOO=1 -u BAR bd edit abh-1",
         "env -- FOO=1 bd edit abh-1",
+        "timeout --signal=TERM 10s bd edit abh-1",
         "command bd edit abh-1",
         "exec bd edit abh-1",
         "cd sub && bd edit abh-1",
@@ -705,6 +706,20 @@ class TestGuardHook(HookTestBase):
         "unset() { :; }; export BD_ALLOW_MIGRATE=1; command unset BD_ALLOW_MIGRATE; bd status",
         "env() { bd migrate schema; }; command env echo hi",
         "bd() { echo safe; }; bd migrate schema",
+        # Round-5 allowed counter-cases (`unset -v`, pos args, `timeout`, stdin, `eval`, `--format`, prefix order, `case ;;`)
+        "bd() { :; }; unset -v bd; bd migrate schema",
+        "f() { echo '$@'; }; f migrate schema",
+        'f() { BD_ALLOW_MIGRATE=$1 bd status; }; f ""',
+        "timeout --help",
+        "timeout --version",
+        'timeout 60 echo "bd migrate schema"',
+        "bash <<'EOF'\necho hello\nEOF",
+        "echo 'bd migrate schema' | cat",
+        "eval 'echo hi'",
+        "bd --format json migrate schema --help",
+        'BD_ALLOW_MIGRATE=1 echo "$(bd status)"',
+        "result=$(bd status) BD_ALLOW_MIGRATE=1 true",
+        "case x in x) export BD_ALLOW_MIGRATE=1 ;; y) bd status ;; esac",
         "export BD_ALLOW_MIGRATE=1; export -n BD_ALLOW_MIGRATE; bd status",
         "BD_ALLOW_MIGRATE= bd status",
         'BD_ALLOW_MIGRATE="" bd status',
@@ -939,6 +954,69 @@ class TestGuardHook(HookTestBase):
         "env() { bd migrate schema; }; env -i echo hi",
         "command() { bd migrate schema; }; command echo hi",
         "bd() { echo safe; }; command bd migrate schema",
+        # Possible vs definite readonly
+        "if false; then readonly BD_ALLOW_MIGRATE; fi; export BD_ALLOW_MIGRATE=1; bd status",
+        "export BD_ALLOW_MIGRATE=1; if false; then readonly BD_ALLOW_MIGRATE; fi; unset BD_ALLOW_MIGRATE; bd status",
+        # Default `unset` function removal and `readonly -f`
+        "bd() { :; }; unset bd; bd migrate schema",
+        "f() { bd migrate schema; }; readonly -f f; unset -f f; f",
+        "f() { bd migrate schema; }; readonly -f f; f() { :; }; f",
+        "f() { bd migrate schema; }; declare -rf f; unset -f f; f",
+        # `declare -g` updating global behind a shadowing `local`
+        "f() { local BD_ALLOW_MIGRATE=; declare -gx BD_ALLOW_MIGRATE=1; }; f; bd status",
+        "g() { declare -gx BD_ALLOW_MIGRATE=1; }; f() { local BD_ALLOW_MIGRATE=; g; }; f; bd status",
+        # Recursive calls after consent changes
+        'f() { if [ -n "$entered" ]; then bd status; else entered=1; export BD_ALLOW_MIGRATE=1; f; fi; }; f',
+        # Absent-function fallback path on conditional definitions
+        "if false; then bd() { :; }; fi; bd migrate schema",
+        "export BD_ALLOW_MIGRATE=1; if false; then unset() { :; }; fi; unset BD_ALLOW_MIGRATE; bd status",
+        "if false; then export() { :; }; fi; export BD_ALLOW_MIGRATE=1; bd status",
+        # Positional argument forwarding in functions and `bash -c`
+        'f() { bd "$@"; }; f migrate schema',
+        'f() { bd "$1" "$2"; }; f migrate schema',
+        "f() { BD_ALLOW_MIGRATE=$1 bd status; }; f 1",
+        'bash -c \'bd "$@"\' bash migrate schema',
+        'bash -c \'bd "$1" "$2"\' _ migrate --force',
+        # `timeout` wrapper
+        "timeout 60 bd migrate schema",
+        "BD_ALLOW_MIGRATE=1 timeout 60 bd status",
+        "timeout -s KILL -k 5 60 bd migrate schema",
+        # Deeply nested substitutions / shells beyond old depth 4
+        "echo $(echo $(echo $(echo $(echo $(bd migrate schema)))))",
+        r"""bash -c 'bash -c "bash -c \"bash -c \\\"bash -c \\\\\\\"bd migrate schema\\\\\\\"\\\"\""'""",
+        # Stdin scripts to shells (`<<EOF`, `<<<`, literal pipelines)
+        "bash <<'EOF'\nbd migrate schema\nEOF",
+        "bash -s <<< 'BD_ALLOW_MIGRATE=1 bd status'",
+        "BD_ALLOW_MIGRATE=1 bash <<< 'bd status'",
+        'bash -s migrate schema <<< \'bd "$@"\'',
+        "echo 'bd migrate schema' | bash",
+        "printf '%s\\n' 'BD_ALLOW_MIGRATE=1 bd status' | sh",
+        # `eval`
+        "eval 'bd migrate schema'",
+        "eval 'export BD_ALLOW_MIGRATE=1'; bd status",
+        "eval bd migrate schema",
+        "f() { eval 'return'; unset BD_ALLOW_MIGRATE; }; export BD_ALLOW_MIGRATE=1; f; bd status",
+        # `--format` value flag
+        "bd --format json migrate schema",
+        "bd migrate --format json schema",
+        # Named coprocesses
+        "coproc worker { bd migrate schema; }",
+        "coproc worker (bd migrate schema)",
+        "coproc bd migrate schema",
+        # `local` inside subshells, command substitutions, and pipelines within functions
+        "f() { (local -x BD_ALLOW_MIGRATE=1; bd status); }; f",
+        'f() { echo "$(local -x BD_ALLOW_MIGRATE=1; bd status)"; }; f',
+        "f() { (local -x BD_ALLOW_MIGRATE=1; bd status) | cat; }; f",
+        # Left-to-right prefix-assignment substitutions on commands with a command word
+        "BD_ALLOW_MIGRATE=1 result=$(bd status) true",
+        # `break` and `continue` in loops
+        "for x in 1; do export BD_ALLOW_MIGRATE=1; break; unset BD_ALLOW_MIGRATE; done; bd status",
+        "for x in 1; do export BD_ALLOW_MIGRATE=1; continue; unset BD_ALLOW_MIGRATE; done; bd status",
+        "while true; do export BD_ALLOW_MIGRATE=1; break; unset BD_ALLOW_MIGRATE; done; bd status",
+        "for x in 1; do for y in 1; do export BD_ALLOW_MIGRATE=1; break 2; unset BD_ALLOW_MIGRATE; done; unset BD_ALLOW_MIGRATE; done; bd status",
+        # `;;&` and `;&` case arm fallthrough
+        "case x in x) export BD_ALLOW_MIGRATE=1 ;;& *) bd status ;; esac",
+        "case x in x) export BD_ALLOW_MIGRATE=1 ;& y) bd status ;; esac",
     ]
 
     def test_auggie_blocks_interactive_bd_edit(self) -> None:
@@ -1019,6 +1097,29 @@ class TestGuardHook(HookTestBase):
         )
         self.assertEqual(res_allow.returncode, 0)
         self.assertEqual(res_allow.stdout, "")
+
+    def test_guard_fails_closed_on_depth_and_recursion_limits(self) -> None:
+        deep_parens = ("(" * 500) + "bd migrate schema" + (")" * 500)
+        deep_subst = ("echo $(" * 20) + "bd migrate schema" + (")" * 20)
+        for label, cmd in (("deep_parens", deep_parens), ("deep_subst", deep_subst)):
+            with self.subTest(case=label):
+                res = self.run_hook(
+                    GUARD_SH,
+                    payload={"tool_name": "bash", "tool_input": {"command": cmd}},
+                )
+                self.assertEqual(res.returncode, 2, f"expected fail-closed exit 2 for {label}")
+                self.assertIn("analysis limits", res.stderr)
+                self.assertEqual(res.stdout, "")
+
+                res_agy = self.run_hook(
+                    GUARD_SH,
+                    args=["--agent", "antigravity"],
+                    payload={"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                )
+                self.assertEqual(res_agy.returncode, 0)
+                data = json.loads(res_agy.stdout)
+                self.assertEqual(data["decision"], "deny")
+                self.assertIn("analysis limits", data["reason"])
 
     def test_non_shell_tool_ignored(self) -> None:
         res = self.run_hook(

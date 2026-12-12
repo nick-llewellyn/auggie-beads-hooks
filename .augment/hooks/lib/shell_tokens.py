@@ -58,6 +58,7 @@ class ShellSegment:
     tokens: tuple[Token, ...]
     substitutions: tuple[str, ...] = ()
     heredoc_substitutions: tuple[str, ...] = ()
+    heredoc_bodies: tuple[str, ...] = ()
 
 
 ShellItem = Union[ShellSegment, ShellOp]
@@ -319,8 +320,8 @@ def _extract_heredoc_substitutions(body: str) -> list[str]:
 
 def _consume_one_heredoc_body(
     text: str, pos: int, delim: str, strip_tabs: bool, delim_quoted: bool
-) -> tuple[int, list[str]]:
-    """Advance `pos` past a single heredoc; return `(new_pos, nested_substitutions)`."""
+) -> tuple[int, str, list[str]]:
+    """Advance `pos` past a single heredoc; return `(new_pos, body_text, nested_substitutions)`."""
     n = len(text)
     body_lines: list[str] = []
     while pos < n:
@@ -336,12 +337,12 @@ def _consume_one_heredoc_body(
             candidate = candidate.lstrip("\t")
         if candidate == delim:
             break
-        if not delim_quoted:
-            body_lines.append(line)
+        body_lines.append(line.lstrip("\t") if strip_tabs else line)
+    body_text = "\n".join(body_lines)
     nested: list[str] = []
-    if not delim_quoted and body_lines:
-        nested.extend(_extract_heredoc_substitutions("\n".join(body_lines)))
-    return pos, nested
+    if not delim_quoted and body_text:
+        nested.extend(_extract_heredoc_substitutions(body_text))
+    return pos, body_text, nested
 
 
 def _consume_heredoc_bodies(
@@ -350,7 +351,7 @@ def _consume_heredoc_bodies(
     """Advance `pos` past queued heredocs; return `(new_pos, nested_substitutions)`."""
     nested: list[str] = []
     for delim, strip_tabs, delim_quoted in pending:
-        pos, subs = _consume_one_heredoc_body(text, pos, delim, strip_tabs, delim_quoted)
+        pos, _, subs = _consume_one_heredoc_body(text, pos, delim, strip_tabs, delim_quoted)
         nested.extend(subs)
     return pos, nested
 
@@ -564,19 +565,27 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                         bool(hd[2]),
                         hd[3],
                     )
-                    i, hd_subs = _consume_one_heredoc_body(
+                    i, hd_body, hd_subs = _consume_one_heredoc_body(
                         command, i, delim, strip_tabs, delim_quoted
                     )
-                    if hd_subs:
+                    if hd_body or hd_subs:
                         if isinstance(seg_idx, int) and isinstance(items[seg_idx], ShellSegment):
                             orig = items[seg_idx]
                             items[seg_idx] = ShellSegment(
                                 orig.tokens,
                                 orig.substitutions + tuple(hd_subs),
                                 orig.heredoc_substitutions + tuple(hd_subs),
+                                orig.heredoc_bodies + ((hd_body,) if hd_body else ()),
                             )
                         else:
-                            items.append(ShellSegment((), tuple(hd_subs), tuple(hd_subs)))
+                            items.append(
+                                ShellSegment(
+                                    (),
+                                    tuple(hd_subs),
+                                    tuple(hd_subs),
+                                    (hd_body,) if hd_body else (),
+                                )
+                            )
                 pending_heredocs.clear()
             continue
 
@@ -587,8 +596,14 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
 
         if ch == ";":
             flush_seg()
-            if i + 1 < n and command[i + 1] == ";":
+            if command.startswith(";;&", i):
+                items.append(ShellOp(";;&"))
+                i += 3
+            elif command.startswith(";;", i):
                 items.append(ShellOp(";;"))
+                i += 2
+            elif command.startswith(";&", i):
+                items.append(ShellOp(";&"))
                 i += 2
             else:
                 items.append(ShellOp(";"))

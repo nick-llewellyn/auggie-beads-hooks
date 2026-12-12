@@ -765,6 +765,7 @@ class _GuardEnvState:
     readonly_migrate_vars: set[str] = field(default_factory=set)
     allexport: bool = False
     functions: dict[str, frozenset[tuple[ShellItem, ...]]] = field(default_factory=dict)
+    exported_functions: set[str] = field(default_factory=set)
     may_local_vars: set[str] = field(default_factory=set)
     must_local_vars: set[str] = field(default_factory=set)
 
@@ -776,6 +777,7 @@ class _GuardEnvState:
             readonly_migrate_vars=set(self.readonly_migrate_vars),
             allexport=self.allexport,
             functions=dict(self.functions),
+            exported_functions=set(self.exported_functions),
             may_local_vars=set(self.may_local_vars),
             must_local_vars=set(self.must_local_vars),
         )
@@ -793,6 +795,7 @@ class _GuardEnvState:
             readonly_migrate_vars=self.readonly_migrate_vars | other.readonly_migrate_vars,
             allexport=self.allexport or other.allexport,
             functions=merged_funcs,
+            exported_functions=self.exported_functions | other.exported_functions,
             may_local_vars=self.may_local_vars | other.may_local_vars,
             must_local_vars=self.must_local_vars & other.must_local_vars,
         )
@@ -1036,6 +1039,7 @@ def _update_env_builtin(
                 continue
             if is_func:
                 state.functions.pop(tok.text, None)
+                state.exported_functions.discard(tok.text)
             elif (
                 tok.text in MIGRATE_CONSENT_ENV_VARS
                 and tok.text not in state.readonly_migrate_vars
@@ -1115,6 +1119,16 @@ def _update_env_builtin(
                 continue
             break
         if is_func:
+            while k < n:
+                tok = args[k]
+                if tok.is_redir:
+                    k += 2
+                    continue
+                if unexport:
+                    state.exported_functions.discard(tok.text)
+                else:
+                    state.exported_functions.add(tok.text)
+                k += 1
             return
         while k < n:
             tok = args[k]
@@ -1197,6 +1211,16 @@ def _update_env_builtin(
                 continue
             break
         if is_func:
+            while k < n:
+                tok = args[k]
+                if tok.is_redir:
+                    k += 2
+                    continue
+                if unexport:
+                    state.exported_functions.discard(tok.text)
+                elif exporting:
+                    state.exported_functions.add(tok.text)
+                k += 1
             return
         is_local_decl = (cmd_name == "local") or (in_function and not is_global)
         while k < n:
@@ -1210,10 +1234,11 @@ def _update_env_builtin(
                 is_append = op == "+="
                 if is_local_decl and name in MIGRATE_CONSENT_ENV_VARS:
                     if name not in state.readonly_migrate_vars:
-                        if name not in state.may_local_vars:
+                        # Bash local bindings inherit `marked_for_export` from the
+                        # enclosing scope; only an explicit unexport clears it.
+                        if name not in state.may_local_vars and not is_append:
                             state.shell_migrate_vars.discard(name)
                             state.exported_migrate_vars.discard(name)
-                            state.marked_for_export.discard(name)
                         state.may_local_vars.add(name)
                         state.must_local_vars.add(name)
                 if is_append and val == "" and prefix_assigns and prefix_assigns.get(name):
@@ -1230,10 +1255,11 @@ def _update_env_builtin(
             elif tok.text in MIGRATE_CONSENT_ENV_VARS:
                 name = tok.text
                 if is_local_decl and name not in state.readonly_migrate_vars:
+                    # Bare `local VAR` / `declare VAR` leaves the shell variable
+                    # unset, but Bash preserves the inherited export attribute and
+                    # child-environment value until overwritten or explicitly unset.
                     if name not in state.may_local_vars:
                         state.shell_migrate_vars.discard(name)
-                        state.exported_migrate_vars.discard(name)
-                        state.marked_for_export.discard(name)
                     state.may_local_vars.add(name)
                     state.must_local_vars.add(name)
                 if unexport:
@@ -1273,9 +1299,23 @@ def _segment_guard_reason(
     leading_assigns: list[tuple[str, bool, str]] = []
     prefix_assigns: dict[str, bool] = {}
     cmd_migrate_vars = set(state.exported_migrate_vars)
+    cmd_exported_funcs: dict[str, frozenset[tuple[ShellItem, ...]]] = {
+        fname: state.functions[fname]
+        for fname in state.exported_functions
+        if fname in state.functions
+    }
     saw_wrapper = False
     saw_external_wrapper = False
     s_expansions = 0
+
+    def _unset_env_name(env_name: str) -> None:
+        cmd_migrate_vars.discard(env_name)
+        if env_name.startswith("BASH_FUNC_"):
+            rest_fn = env_name[len("BASH_FUNC_") :]
+            for suffix in ("%%", "()"):
+                if rest_fn.endswith(suffix):
+                    cmd_exported_funcs.pop(rest_fn[: -len(suffix)], None)
+                    break
 
     # Strip leading shell control keywords, redirections, env assignments, and wrappers.
     while idx < len(toks):
@@ -1316,6 +1356,65 @@ def _segment_guard_reason(
                             cmd_migrate_vars.discard(name)
             idx += 1
             continue
+
+        # Resolve known shell functions BEFORE builtins and wrappers (unless bypassed
+        # by `command`, `builtin`, `env`, etc., or already active in `call_stack`).
+        if (
+            not saw_wrapper
+            and tok.text in state.functions
+            and tok.text not in call_stack
+        ):
+            fn_name = tok.text
+            bodies = state.functions[fn_name]
+            caller_snapshot = state.copy()
+            call_state = state.copy()
+            call_state.may_local_vars = set()
+            call_state.must_local_vars = set()
+            prefix_shadowed = set(prefix_assigns.keys())
+            for name, has_val in prefix_assigns.items():
+                if name not in call_state.readonly_migrate_vars:
+                    if has_val:
+                        call_state.shell_migrate_vars.add(name)
+                        call_state.exported_migrate_vars.add(name)
+                        call_state.marked_for_export.add(name)
+                    else:
+                        call_state.shell_migrate_vars.discard(name)
+                        call_state.exported_migrate_vars.discard(name)
+
+            exit_states: list[_GuardEnvState] = []
+            next_stack = call_stack | {fn_name}
+            for body in bodies:
+                if not body:
+                    exit_states.append(caller_snapshot.copy())
+                    continue
+                sub_eval = _GuardFlowEvaluator(
+                    list(body), depth=depth, call_stack=next_stack, in_function=True
+                )
+                reason, fallthrough = sub_eval.eval_list(call_state.copy())
+                if reason is not None:
+                    return reason, False
+                body_exits = list(sub_eval.returned_states)
+                if fallthrough is not None:
+                    body_exits.append(fallthrough)
+                for ex in body_exits:
+                    exit_states.append(
+                        _restore_frame_locals(caller_snapshot, ex, prefix_shadowed)
+                    )
+
+            if exit_states:
+                merged = exit_states[0]
+                for b in exit_states[1:]:
+                    merged = merged.join(b)
+                state.exported_migrate_vars = merged.exported_migrate_vars
+                state.shell_migrate_vars = merged.shell_migrate_vars
+                state.marked_for_export = merged.marked_for_export
+                state.readonly_migrate_vars = merged.readonly_migrate_vars
+                state.allexport = merged.allexport
+                state.functions = merged.functions
+                state.exported_functions = merged.exported_functions
+                state.may_local_vars = merged.may_local_vars
+                state.must_local_vars = merged.must_local_vars
+            return None, False
 
         base = os.path.basename(tok.text)
         if tok.text == "builtin":
@@ -1358,19 +1457,20 @@ def _segment_guard_reason(
                     if not options_done:
                         if w.text in {"-i", "--ignore-environment", "-"}:
                             cmd_migrate_vars.clear()
+                            cmd_exported_funcs.clear()
                             idx += 1
                             continue
                         if w.text in {"-u", "--unset"}:
                             if idx + 1 < len(toks):
-                                cmd_migrate_vars.discard(toks[idx + 1].text)
+                                _unset_env_name(toks[idx + 1].text)
                             idx += 2
                             continue
                         if w.text.startswith("-u") and len(w.text) > 2:
-                            cmd_migrate_vars.discard(w.text[2:])
+                            _unset_env_name(w.text[2:])
                             idx += 1
                             continue
                         if w.text.startswith("--unset="):
-                            cmd_migrate_vars.discard(w.text.split("=", 1)[1])
+                            _unset_env_name(w.text.split("=", 1)[1])
                             idx += 1
                             continue
                         if (
@@ -1407,9 +1507,10 @@ def _segment_guard_reason(
                             if not w.text.startswith("--"):
                                 if "i" in w.text[1:]:
                                     cmd_migrate_vars.clear()
+                                    cmd_exported_funcs.clear()
                                 if w.text.endswith("u"):
                                     if idx + 1 < len(toks):
-                                        cmd_migrate_vars.discard(toks[idx + 1].text)
+                                        _unset_env_name(toks[idx + 1].text)
                                     idx += 2
                                     continue
                                 if w.text.endswith("C"):
@@ -1544,12 +1645,14 @@ def _segment_guard_reason(
                 while j < len(toks) and toks[j].is_redir:
                     j += 2
                 if j < len(toks):
+                    child_funcs = cmd_exported_funcs if base in {"bash", "sh"} else None
                     return (
                         guard_block_reason(
                             toks[j].text,
                             depth=depth + 1,
                             inherited_migrate_vars=frozenset(cmd_migrate_vars),
                             initial_allexport=shell_allexport,
+                            inherited_functions=child_funcs,
                         ),
                         False,
                     )
@@ -1561,63 +1664,6 @@ def _segment_guard_reason(
         if not saw_wrapper and leading_assigns:
             for name, is_append, val in leading_assigns:
                 _apply_var_assignment(state, name, val, append=is_append)
-        return None, False
-
-    # Evaluate calls to stored shell functions using the invocation state.
-    # Finite acyclic function chains are analyzed independently of substitution
-    # depth; cycles are bounded by `call_stack`.
-    if (
-        not saw_wrapper
-        and toks[idx].text in state.functions
-        and toks[idx].text not in call_stack
-    ):
-        fn_name = toks[idx].text
-        bodies = state.functions[fn_name]
-        caller_snapshot = state.copy()
-        call_state = state.copy()
-        call_state.may_local_vars = set()
-        call_state.must_local_vars = set()
-        prefix_shadowed = set(prefix_assigns.keys())
-        for name, has_val in prefix_assigns.items():
-            if name not in call_state.readonly_migrate_vars:
-                if has_val:
-                    call_state.shell_migrate_vars.add(name)
-                    call_state.exported_migrate_vars.add(name)
-                    call_state.marked_for_export.add(name)
-                else:
-                    call_state.shell_migrate_vars.discard(name)
-                    call_state.exported_migrate_vars.discard(name)
-
-        exit_states: list[_GuardEnvState] = []
-        next_stack = call_stack | {fn_name}
-        for body in bodies:
-            if not body:
-                exit_states.append(caller_snapshot.copy())
-                continue
-            sub_eval = _GuardFlowEvaluator(
-                list(body), depth=depth, call_stack=next_stack, in_function=True
-            )
-            reason, fallthrough = sub_eval.eval_list(call_state.copy())
-            if reason is not None:
-                return reason, False
-            body_exits = list(sub_eval.returned_states)
-            if fallthrough is not None:
-                body_exits.append(fallthrough)
-            for ex in body_exits:
-                exit_states.append(_restore_frame_locals(caller_snapshot, ex, prefix_shadowed))
-
-        if exit_states:
-            merged = exit_states[0]
-            for b in exit_states[1:]:
-                merged = merged.join(b)
-            state.exported_migrate_vars = merged.exported_migrate_vars
-            state.shell_migrate_vars = merged.shell_migrate_vars
-            state.marked_for_export = merged.marked_for_export
-            state.readonly_migrate_vars = merged.readonly_migrate_vars
-            state.allexport = merged.allexport
-            state.functions = merged.functions
-            state.may_local_vars = merged.may_local_vars
-            state.must_local_vars = merged.must_local_vars
         return None, False
 
     if os.path.basename(toks[idx].text) != "bd":
@@ -2384,14 +2430,18 @@ def guard_block_reason(
     depth: int = 0,
     inherited_migrate_vars: frozenset[str] = frozenset(),
     initial_allexport: bool = False,
+    inherited_functions: dict[str, frozenset[tuple[ShellItem, ...]]] | None = None,
 ) -> str | None:
     if not command or not command.strip():
         return None
+    funcs = dict(inherited_functions) if inherited_functions else {}
     state = _GuardEnvState(
         exported_migrate_vars=set(inherited_migrate_vars),
         shell_migrate_vars=set(inherited_migrate_vars),
         marked_for_export=set(inherited_migrate_vars),
         allexport=initial_allexport,
+        functions=funcs,
+        exported_functions=set(funcs.keys()),
     )
     return _eval_command_string(command, state, depth=depth)
 

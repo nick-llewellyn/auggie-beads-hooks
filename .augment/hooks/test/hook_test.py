@@ -689,12 +689,22 @@ class TestGuardHook(HookTestBase):
         'env -S \'echo "bd\\_migrate\\_schema"\'',
         "f() { local -x BD_ALLOW_MIGRATE=1; }; f; bd status",
         "f() { local -x BD_ALLOW_MIGRATE=1; return; }; f; bd status",
-        "export BD_ALLOW_MIGRATE=1; f() { local BD_ALLOW_MIGRATE; bd status; }; f",
+        "export BD_ALLOW_MIGRATE=1; f() { local BD_ALLOW_MIGRATE=; bd status; }; f",
+        "export BD_ALLOW_MIGRATE=1; f() { local BD_ALLOW_MIGRATE; unset BD_ALLOW_MIGRATE; bd status; }; f",
         "export BD_ALLOW_MIGRATE=1; f() { declare -g BD_ALLOW_MIGRATE=; }; f; bd status",
         "export BD_ALLOW_MIGRATE=1; f() { local -r BD_ALLOW_MIGRATE=; }; f; unset BD_ALLOW_MIGRATE; bd status",
         "export BD_ALLOW_MIGRATE=1; f() { unset BD_ALLOW_MIGRATE; return; }; f; bd status",
         "export BD_ALLOW_MIGRATE=1; f() { (return); unset BD_ALLOW_MIGRATE; }; f; bd status",
         "export BD_ALLOW_MIGRATE=1; f() { return & unset BD_ALLOW_MIGRATE; }; f; bd status",
+        # Exported function clearing & function-shadowing bypasses (allowed)
+        "f() { bd migrate schema; }; bash -c f",
+        "f() { bd migrate schema; }; export -f f; env -i bash -c f",
+        "f() { bd migrate schema; }; export -f f; export -nf f; bash -c f",
+        "f() { bd migrate schema; }; export -f f; unset -f f; bash -c f",
+        "unset() { :; }; export BD_ALLOW_MIGRATE=1; builtin unset BD_ALLOW_MIGRATE; bd status",
+        "unset() { :; }; export BD_ALLOW_MIGRATE=1; command unset BD_ALLOW_MIGRATE; bd status",
+        "env() { bd migrate schema; }; command env echo hi",
+        "bd() { echo safe; }; bd migrate schema",
         "export BD_ALLOW_MIGRATE=1; export -n BD_ALLOW_MIGRATE; bd status",
         "BD_ALLOW_MIGRATE= bd status",
         'BD_ALLOW_MIGRATE="" bd status',
@@ -911,6 +921,24 @@ class TestGuardHook(HookTestBase):
         "f() { if cond; then return; else return; fi; unset BD_ALLOW_MIGRATE; }; export BD_ALLOW_MIGRATE=1; f; bd status",
         "f() { export BD_ALLOW_MIGRATE=1; return; unset BD_ALLOW_MIGRATE; }; f; bd status",
         'f() { return "$(bd status)"; }; export BD_ALLOW_MIGRATE=1; f',
+        # Inherited export attribute & bare local declarations (Bash semantics)
+        "export BD_ALLOW_MIGRATE=; f() { local BD_ALLOW_MIGRATE=1; bd status; }; f",
+        "export BD_ALLOW_MIGRATE=; f() { declare BD_ALLOW_MIGRATE=1; bd status; }; f",
+        "export BD_ALLOW_MIGRATE=; f() { typeset BD_ALLOW_MIGRATE=1; bd status; }; f",
+        "export BD_ALLOW_MIGRATE=1; f() { local BD_ALLOW_MIGRATE; bd status; }; f",
+        "export BD_ALLOW_MIGRATE=1; f() { local BD_ALLOW_MIGRATE; BD_ALLOW_MIGRATE=1; bd status; }; f",
+        "export BD_ALLOW_MIGRATE=1; f() { declare BD_ALLOW_MIGRATE; bd status; }; f",
+        # Exported functions inherited by nested bash/sh
+        "f() { bd migrate schema; }; export -f f; bash -c f",
+        "f() { bd migrate schema; }; declare -fx f; bash -c f",
+        "f() { bd status; }; export -f f; export BD_ALLOW_MIGRATE=1; bash -c f",
+        "f() { bd migrate schema; }; export -f f; bash -c 'bash -c f'",
+        # Functions shadowing builtins/wrappers
+        "unset() { :; }; export BD_ALLOW_MIGRATE=1; unset BD_ALLOW_MIGRATE; bd status",
+        "env() { bd migrate schema; }; env",
+        "env() { bd migrate schema; }; env -i echo hi",
+        "command() { bd migrate schema; }; command echo hi",
+        "bd() { echo safe; }; command bd migrate schema",
     ]
 
     def test_auggie_blocks_interactive_bd_edit(self) -> None:

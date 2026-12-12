@@ -669,6 +669,21 @@ class TestGuardHook(HookTestBase):
         "export BD_ALLOW_MIGRATE=; export BD_ALLOW_MIGRATE+=; bd status",
         "env BD_ALLOW_MIGRATE+=1 bd status",
         "bash -a +a -c 'BD_ALLOW_MIGRATE=1; bd status'",
+        # Readonly, wrapped prefix, compound redirs, functions, assignment order (allowed)
+        "export BD_ALLOW_MIGRATE=1; readonly BD_ALLOW_MIGRATE; env -u BD_ALLOW_MIGRATE bd status",
+        "export BD_ALLOW_MIGRATE=1; time unset BD_ALLOW_MIGRATE; bd status",
+        "BD_ALLOW_MIGRATE=1 command export FOO=1; bd status",
+        '{ export BD_ALLOW_MIGRATE=1; } >"$(bd status)"',
+        'if true; then export BD_ALLOW_MIGRATE=1; fi >"$(bd status)"',
+        'for BD_ALLOW_MIGRATE in ""; do export BD_ALLOW_MIGRATE; bd status; done',
+        "f() { export BD_ALLOW_MIGRATE=1; }; bd status",
+        "export BD_ALLOW_MIGRATE=1; f() { unset BD_ALLOW_MIGRATE; }; f; bd status",
+        "f() { true; }; BD_ALLOW_MIGRATE=1 f; bd status",
+        "f() { bd status; }; unset -f f; export BD_ALLOW_MIGRATE=1; f",
+        "f() { bd status; }; export BD_ALLOW_MIGRATE=1; command f",
+        "f() { f; }; f",
+        'set -a; result=$(bd status) BD_ALLOW_MIGRATE=1',
+        'export BD_ALLOW_MIGRATE=1; BD_ALLOW_MIGRATE= result=$(bd status)',
         "export BD_ALLOW_MIGRATE=1; export -n BD_ALLOW_MIGRATE; bd status",
         "BD_ALLOW_MIGRATE= bd status",
         'BD_ALLOW_MIGRATE="" bd status',
@@ -819,6 +834,46 @@ class TestGuardHook(HookTestBase):
         'export BD_ALLOW_MIGRATE=1; (true) >"$(bd status)"; unset BD_ALLOW_MIGRATE',
         'export BD_ALLOW_MIGRATE=1; for x in $(bd status); do echo "$x"; done; unset BD_ALLOW_MIGRATE',
         'set -a; echo "$(BD_ALLOW_MIGRATE=1; bd status)"; set +a',
+        # Readonly prevents unset/reassignment/unexport
+        "export BD_ALLOW_MIGRATE=1; readonly BD_ALLOW_MIGRATE; unset BD_ALLOW_MIGRATE; bd status",
+        "export BD_ALLOW_MIGRATE=1; readonly BD_ALLOW_MIGRATE; export -n BD_ALLOW_MIGRATE; bd status",
+        "export BD_ALLOW_MIGRATE=1; readonly BD_ALLOW_MIGRATE; BD_ALLOW_MIGRATE= bd status",
+        "export BD_ALLOW_MIGRATE=1; declare -r BD_ALLOW_MIGRATE; unset BD_ALLOW_MIGRATE; bd status",
+        "declare -rx BD_ALLOW_MIGRATE=1; unset BD_ALLOW_MIGRATE; bd status",
+        "readonly BD_ALLOW_MIGRATE=1; export BD_ALLOW_MIGRATE; bd status",
+        # Reserved word `time` before assignment prefixes and compound commands
+        "time BD_ALLOW_MIGRATE=1 bd status",
+        "time -p BD_ALLOW_MIGRATE=1 bd status",
+        "export BD_ALLOW_MIGRATE=1; time (unset BD_ALLOW_MIGRATE); bd status",
+        "/usr/bin/time bd migrate schema",
+        # Prefix assignments visible to wrapped builtins (`command export`, `builtin export`)
+        "BD_ALLOW_MIGRATE=1 command export BD_ALLOW_MIGRATE; bd status",
+        "BD_ALLOW_MIGRATE=1 builtin export BD_ALLOW_MIGRATE; bd status",
+        "BD_ALLOW_MIGRATE=1 command declare -x BD_ALLOW_MIGRATE; bd status",
+        # Compound trailing redirections evaluated with entry state
+        'export BD_ALLOW_MIGRATE=1; { unset BD_ALLOW_MIGRATE; } >"$(bd status)"',
+        'export BD_ALLOW_MIGRATE=1; if true; then unset BD_ALLOW_MIGRATE; else unset BD_ALLOW_MIGRATE; fi >"$(bd status)"',
+        'export BD_ALLOW_MIGRATE=1; while false; do true; done >"$(bd status)"',
+        'export BD_ALLOW_MIGRATE=1; for x in 1; do true; done >"$(bd status)"',
+        'export BD_ALLOW_MIGRATE=1; case x in a) true;; esac >"$(bd status)"',
+        # `for` loop header variable assignment and multi-iteration fixed-point convergence
+        "for BD_ALLOW_MIGRATE in 1; do export BD_ALLOW_MIGRATE; bd status; done",
+        "set -a; for BD_ALLOW_MIGRATE in 1; do bd status; done",
+        "for BD_ALLOW_MIGRATE; do export BD_ALLOW_MIGRATE; bd status; done",
+        "for x in 1 2 3; do bd status; BD_ALLOW_MIGRATE=1; set -a; done",
+        "while true; do bd status; BD_ALLOW_MIGRATE=1; set -a; done",
+        # Stored function bodies evaluated at call sites
+        "f() { bd status; }; export BD_ALLOW_MIGRATE=1; f",
+        "function f { bd status; }; export BD_ALLOW_MIGRATE=1; f",
+        "function f() { bd status; }; export BD_ALLOW_MIGRATE=1; f",
+        "f() { export BD_ALLOW_MIGRATE=1; }; f; bd status",
+        "f() { bd status; }; BD_ALLOW_MIGRATE=1 f",
+        "f() { bd migrate schema; }; f",
+        "export BD_ALLOW_MIGRATE=1; f() { unset BD_ALLOW_MIGRATE; }; false && f; bd status",
+        # Left-to-right assignment/substitution ordering in assignment-only commands
+        'set -a; BD_ALLOW_MIGRATE=1 result=$(bd status)',
+        'set -a; BD_ALLOW_MIGRATE=1 >"$(bd status)"',
+        'export BD_ALLOW_MIGRATE=1; BD_ALLOW_MIGRATE=$(bd status)',
     ]
 
     def test_auggie_blocks_interactive_bd_edit(self) -> None:

@@ -41,6 +41,7 @@ class Token:
     is_redir: bool = False
     assign_prefix_unquoted: bool = False
     single_quoted_dollar: bool = False
+    substitutions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,7 @@ class ShellSegment:
 
     tokens: tuple[Token, ...]
     substitutions: tuple[str, ...] = ()
+    heredoc_substitutions: tuple[str, ...] = ()
 
 
 ShellItem = Union[ShellSegment, ShellOp]
@@ -363,6 +365,7 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
     items: list[ShellItem] = []
     cur_seg: list[Token] = []
     cur_subs: list[str] = []
+    cur_tok_subs: list[str] = []
     cur_chars: list[str] = []
     in_token = False
     tok_quoted = False
@@ -385,6 +388,8 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
             return
         word = "".join(cur_chars)
         cur_chars.clear()
+        tok_subs = tuple(cur_tok_subs)
+        cur_tok_subs.clear()
         quoted = tok_quoted
         assign_ok = assign_unquoted
         sq_dollar = single_quoted_dollar
@@ -400,6 +405,7 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                 is_redir=False,
                 assign_prefix_unquoted=assign_ok,
                 single_quoted_dollar=sq_dollar,
+                substitutions=tok_subs,
             )
         )
         if expect_heredoc_delim is not None:
@@ -453,17 +459,20 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                     raw, i, arith_subs = _read_arith_expansion(command, i)
                     cur_chars.append(raw)
                     cur_subs.extend(arith_subs)
+                    cur_tok_subs.extend(arith_subs)
                 else:
                     start = i
                     inner, i = _read_paren_subst(command, i)
                     cur_chars.append(command[start:i])
                     cur_subs.append(inner)
+                    cur_tok_subs.append(inner)
                 continue
             if ch == "`":
                 start = i
                 inner, i = _read_backtick(command, i)
                 cur_chars.append(command[start:i])
                 cur_subs.append(inner)
+                cur_tok_subs.append(inner)
                 continue
             cur_chars.append(ch)
             i += 1
@@ -500,11 +509,13 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                 raw, i, arith_subs = _read_arith_expansion(command, i)
                 cur_chars.append(raw)
                 cur_subs.extend(arith_subs)
+                cur_tok_subs.extend(arith_subs)
             else:
                 start = i
                 inner, i = _read_paren_subst(command, i)
                 cur_chars.append(command[start:i])
                 cur_subs.append(inner)
+                cur_tok_subs.append(inner)
             in_token = True
             continue
 
@@ -513,6 +524,7 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
             inner, i = _read_backtick(command, i)
             cur_chars.append(command[start:i])
             cur_subs.append(inner)
+            cur_tok_subs.append(inner)
             in_token = True
             continue
 
@@ -522,6 +534,7 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
             inner, i = _read_paren_subst(command, i)
             cur_chars.append(command[start:i])
             cur_subs.append(inner)
+            cur_tok_subs.append(inner)
             in_token = True
             continue
 
@@ -558,10 +571,12 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                         if isinstance(seg_idx, int) and isinstance(items[seg_idx], ShellSegment):
                             orig = items[seg_idx]
                             items[seg_idx] = ShellSegment(
-                                orig.tokens, orig.substitutions + tuple(hd_subs)
+                                orig.tokens,
+                                orig.substitutions + tuple(hd_subs),
+                                orig.heredoc_substitutions + tuple(hd_subs),
                             )
                         else:
-                            items.append(ShellSegment((), tuple(hd_subs)))
+                            items.append(ShellSegment((), tuple(hd_subs), tuple(hd_subs)))
                 pending_heredocs.clear()
             continue
 

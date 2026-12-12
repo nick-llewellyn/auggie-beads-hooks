@@ -635,6 +635,130 @@ class TestGuardHook(HookTestBase):
         # Quoted control keyword or argument is not a command boundary
         'echo "then" bd edit abh-1',
         'echo ";" bd edit abh-1',
+        # Safe `bd migrate` usage & `--help` bypasses
+        "bd migrate --help",
+        "bd migrate -h",
+        "bd migrate schema --help",
+        "bd migrate schema -h",
+        "bd migrate --force --help",
+        "bd migrate -C /tmp/repo --help",
+        "bd -C /tmp/repo migrate schema --help",
+        "bd --help migrate schema",
+        "bd -h migrate --force",
+        "bd help migrate schema",
+        'bash -c "bd migrate schema --help"',
+        "bd migrate --inspect",
+        "bd migrate --dry-run",
+        "bd migrate hooks",
+        "bd migrate sync",
+        "bd migrate --force=false",
+        "bd migrate --force=0",
+        "bd migrate -C schema",
+        "bd -C migrate schema",
+        "bd migrate -- --force",
+        # Env vars unset/cleared or without invoking `bd`
+        "unset BD_ALLOW_MIGRATE && bd status",
+        "export BD_ALLOW_MIGRATE=1; unset BD_ALLOW_MIGRATE; bd status",
+        "export BD_ALLOW_MIGRATE=1; export -n BD_ALLOW_MIGRATE; bd status",
+        "BD_ALLOW_MIGRATE= bd status",
+        'BD_ALLOW_MIGRATE="" bd status',
+        "env -u BD_ALLOW_MIGRATE bd status",
+        "export BD_ALLOW_MIGRATE=1; env -u BD_ALLOW_MIGRATE bd status",
+        "export BD_ALLOW_MIGRATE=1; env -i bd status",
+        "BD_ALLOW_MIGRATE=1 env -i bd status",
+        'BD_ALLOW_MIGRATE=1 bash -c "unset BD_ALLOW_MIGRATE; bd status"',
+        "BD_ALLOW_MIGRATE=1 echo hello",
+        "BD_ALLOW_MIGRATE=1 true && bd status",
+        'BD_ALLOW_MIGRATE=1 bash -c "echo hello"',
+        "export BD_ALLOW_MIGRATE=1; command -v bd",
+        "export BD_ALLOW_MIGRATE=1; echo done",
+        'bash -c "export BD_ALLOW_MIGRATE=1" && bd status',
+        "BD_ALLOW_MIGRATE=1 mybd status",
+        "mybd migrate schema",
+        # Mentions in quotes, notes, comments, and literal heredocs
+        'bd update abh-1 --notes "never run bd migrate schema or set BD_ALLOW_MIGRATE=1"',
+        'echo "bd migrate schema"',
+        'echo "BD_ALLOW_MIGRATE=1 bd status"',
+        'rg "BD_ALLOW_MIGRATE" README.md',
+        'git commit -m "block bd migrate schema and BD_ALLOW_MIGRATE"',
+        "# bd migrate schema",
+        "# export BD_ALLOW_MIGRATE=1\nbd status",
+        "cat <<'EOF'\nbd migrate schema\nBD_ALLOW_MIGRATE=1 bd status\nEOF",
+        "cat <<EOF\nbd migrate schema\nBD_ALLOW_MIGRATE=1 bd status\nEOF",
+    ]
+
+    BLOCKED_MIGRATE_COMMANDS = [
+        # Bare `bd migrate schema` and `bd migrate ... --force`
+        "bd migrate schema",
+        "bd migrate schema --json",
+        "bd migrate schema --force",
+        "bd migrate --force",
+        "bd migrate --force --yes",
+        "bd migrate --force=true",
+        "bd migrate --force=1",
+        "bd migrate hooks --force",
+        "bd migrate schema --force=false",
+        "bd migrate schema -- --help",
+        "bd migrate --force -- --help",
+        # Global flags before `migrate` and flags after `migrate`
+        "bd -C /tmp/repo migrate schema",
+        "bd --directory /tmp/repo --quiet migrate schema",
+        "bd --db=/tmp/x --sandbox migrate --force",
+        "bd --database my_db migrate -C /tmp/repo schema",
+        "bd migrate -C /tmp/repo schema",
+        "bd migrate --json schema",
+        "/opt/homebrew/bin/bd migrate schema",
+        # Quoted words, control structures, substitutions
+        "b''d migrate schema",
+        "bd mig''rate sch''ema",
+        '"bd" "migrate" "schema"',
+        "cd sub && bd migrate schema",
+        "if true; then bd migrate schema; fi",
+        'echo "$(bd migrate schema)"',
+        "cat <<EOF\n$(bd migrate schema)\nEOF",
+        # Wrappers (`env`, `command`, `exec`, `bash -c`, `sh -c`)
+        "command bd migrate schema",
+        "exec bd migrate schema",
+        "env FOO=1 bd migrate schema",
+        'env -S "bd migrate schema"',
+        'bash -c "bd migrate schema"',
+        'bash -lc "bd -C /tmp/repo migrate --force"',
+        'bash -eo pipefail -c "bd migrate schema"',
+        'sh -c -- "bd migrate schema"',
+        # `BD_ALLOW_MIGRATE` / `BD_ALLOW_REMOTE_MIGRATE` overrides
+        "BD_ALLOW_MIGRATE=1 bd status",
+        "BD_ALLOW_REMOTE_MIGRATE=1 bd ready",
+        'BD_ALLOW_MIGRATE="1" bd list',
+        "BD_ALLOW_MIGRATE=true /opt/homebrew/bin/bd prime",
+        "FOO=bar BD_ALLOW_MIGRATE=1 bd status",
+        "BD_ALLOW_MIGRATE+=1 bd status",
+        "env BD_ALLOW_MIGRATE=1 bd status",
+        'env "BD_ALLOW_REMOTE_MIGRATE=1" bd ready',
+        "env -u FOO BD_ALLOW_MIGRATE=1 bd list",
+        'env -S "BD_ALLOW_MIGRATE=1 bd status"',
+        'env -S "BD_ALLOW_MIGRATE=1" bd status',
+        "sudo BD_ALLOW_MIGRATE=1 bd status",
+        "export BD_ALLOW_MIGRATE=1 && bd status",
+        "export BD_ALLOW_REMOTE_MIGRATE=1; bd ready",
+        "export FOO=1 BD_ALLOW_MIGRATE=1; cd sub && bd list",
+        "BD_ALLOW_MIGRATE=1; export BD_ALLOW_MIGRATE; bd status",
+        "export BD_ALLOW_MIGRATE; BD_ALLOW_MIGRATE=1; bd status",
+        "declare -x BD_ALLOW_MIGRATE=1; bd status",
+        "typeset -x BD_ALLOW_REMOTE_MIGRATE=1; bd status",
+        "set -a; BD_ALLOW_MIGRATE=1; bd status",
+        "set -o allexport; BD_ALLOW_MIGRATE=1; bd status",
+        "set -eo allexport; BD_ALLOW_MIGRATE=1; bd status",
+        "command export BD_ALLOW_MIGRATE=1; bd status",
+        "builtin export BD_ALLOW_MIGRATE=1; bd status",
+        "if true; then export BD_ALLOW_MIGRATE=1; fi && bd status",
+        'export BD_ALLOW_MIGRATE=1; echo "$(bd status)"',
+        'BD_ALLOW_MIGRATE=1 bash -c "bd status"',
+        'env BD_ALLOW_REMOTE_MIGRATE=1 sh -c "bd ready"',
+        'export BD_ALLOW_MIGRATE=1; bash -c "bd list"',
+        'bash -c "BD_ALLOW_MIGRATE=1 bd status"',
+        'zsh -c "export BD_ALLOW_MIGRATE=1 && bd prime"',
+        "BD_ALLOW_MIGRATE=1 bd --help",
+        "BD_ALLOW_MIGRATE=1 env -i BD_ALLOW_REMOTE_MIGRATE=1 bd status",
     ]
 
     def test_auggie_blocks_interactive_bd_edit(self) -> None:
@@ -646,6 +770,18 @@ class TestGuardHook(HookTestBase):
                 )
                 self.assertEqual(res.returncode, 2, f"expected exit 2 for: {cmd}")
                 self.assertIn("bd update", res.stderr)
+                self.assertEqual(res.stdout, "")
+
+    def test_auggie_blocks_unconsented_migrations(self) -> None:
+        for cmd in self.BLOCKED_MIGRATE_COMMANDS:
+            with self.subTest(cmd=cmd):
+                res = self.run_hook(
+                    GUARD_SH,
+                    payload={"tool_name": "bash", "tool_input": {"command": cmd}},
+                )
+                self.assertEqual(res.returncode, 2, f"expected exit 2 for: {cmd}")
+                self.assertIn("operator consent", res.stderr)
+                self.assertIn("back up", res.stderr)
                 self.assertEqual(res.stdout, "")
 
     def test_auggie_allows_safe_commands(self) -> None:
@@ -669,6 +805,31 @@ class TestGuardHook(HookTestBase):
         data = json.loads(res_deny.stdout)
         self.assertEqual(data["decision"], "deny")
         self.assertIn("bd update", data["reason"])
+
+        res_deny_migrate = self.run_hook(
+            GUARD_SH,
+            args=["--agent", "antigravity"],
+            payload={"toolCall": {"name": "run_command", "args": {"CommandLine": "bd migrate schema"}}},
+        )
+        self.assertEqual(res_deny_migrate.returncode, 0)
+        data_migrate = json.loads(res_deny_migrate.stdout)
+        self.assertEqual(data_migrate["decision"], "deny")
+        self.assertIn("operator consent", data_migrate["reason"])
+
+        res_deny_env = self.run_hook(
+            GUARD_SH,
+            args=["--agent", "antigravity"],
+            payload={
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "BD_ALLOW_MIGRATE=1 bd status"},
+                }
+            },
+        )
+        self.assertEqual(res_deny_env.returncode, 0)
+        data_env = json.loads(res_deny_env.stdout)
+        self.assertEqual(data_env["decision"], "deny")
+        self.assertIn("operator consent", data_env["reason"])
 
         # Critical: allow MUST emit empty stdout, NOT `{"decision": "allow"}`!
         res_allow = self.run_hook(

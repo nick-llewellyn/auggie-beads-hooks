@@ -3,7 +3,7 @@
 
 Subcommands:
   prime  (SessionStart)      Optional short-timeout pull + `bd prime` context injection
-  guard  (PreToolUse)        Block interactive `bd edit` calls that hang agents
+  guard  (PreToolUse)        Block interactive `bd edit` and unconsented schema migrations
   sync   (Stop / SessionEnd) State-based Dolt commit + optional push under fcntl.flock
 """
 
@@ -78,11 +78,20 @@ WRAPPER_COMMANDS = {"env", "command", "exec", "nohup", "time", "nice", "sudo"}
 SHELL_COMMANDS = {"sh", "bash", "zsh", "dash"}
 CONTROL_KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "{", "!", "coproc"}
 
-ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
+ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)$", re.DOTALL)
+
+MIGRATE_CONSENT_ENV_VARS = frozenset({"BD_ALLOW_MIGRATE", "BD_ALLOW_REMOTE_MIGRATE"})
 
 BD_EDIT_BLOCK_MESSAGE = (
     "beads: 'bd edit' opens an interactive $EDITOR and hangs agent sessions. "
     "Use non-interactive 'bd update <id> --title/--description/--notes/--design/--acceptance' instead."
+)
+
+BD_MIGRATE_BLOCK_MESSAGE = (
+    "beads: schema migrations ('bd migrate schema', 'bd migrate --force', "
+    "'BD_ALLOW_MIGRATE', 'BD_ALLOW_REMOTE_MIGRATE') are one-way and require "
+    "explicit operator consent. Stop and ask the user to back up the store "
+    "and run the migration manually."
 )
 
 
@@ -730,43 +739,350 @@ def cmd_prime(agent: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Subcommand: guard (PreToolUse — block interactive `bd edit`)
+# Subcommand: guard (PreToolUse — block `bd edit` and unconsented migrations)
 # ---------------------------------------------------------------------------
 
 
-def _segment_invokes_bd_edit(tokens: list[Token], depth: int = 0) -> bool:
-    """Return True if a single shell command segment invokes interactive `bd edit`."""
+@dataclass
+class _GuardEnvState:
+    exported_migrate_vars: set[str]
+    shell_migrate_vars: set[str]
+    marked_for_export: set[str]
+    allexport: bool = False
+
+
+def _apply_var_assignment(
+    state: _GuardEnvState,
+    name: str,
+    val: str,
+    *,
+    force_export: bool = False,
+    unexport: bool = False,
+) -> None:
+    if name not in MIGRATE_CONSENT_ENV_VARS:
+        return
+    if val != "":
+        state.shell_migrate_vars.add(name)
+        if unexport:
+            state.marked_for_export.discard(name)
+            state.exported_migrate_vars.discard(name)
+        elif force_export or state.allexport or name in state.marked_for_export:
+            state.marked_for_export.add(name)
+            state.exported_migrate_vars.add(name)
+    else:
+        state.shell_migrate_vars.discard(name)
+        state.exported_migrate_vars.discard(name)
+        if unexport:
+            state.marked_for_export.discard(name)
+        elif force_export:
+            state.marked_for_export.add(name)
+
+
+def _update_env_builtin(cmd_name: str, args: list[Token], state: _GuardEnvState) -> None:
+    """Update tracked shell/export migration-override vars for env builtins."""
+    k = 0
+    n = len(args)
+
+    if cmd_name == "set":
+        while k < n:
+            tok = args[k]
+            if tok.is_redir:
+                k += 2
+                continue
+            if tok.text in {"--", "-"}:
+                break
+            if tok.text in {"-o", "+o"}:
+                if k + 1 < n and args[k + 1].text.lower().replace("_", "") == "allexport":
+                    state.allexport = tok.text == "-o"
+                k += 2
+                continue
+            if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+                if "a" in tok.text[1:]:
+                    state.allexport = True
+                if tok.text.endswith("o"):
+                    if k + 1 < n and args[k + 1].text.lower().replace("_", "") == "allexport":
+                        state.allexport = True
+                    k += 2
+                    continue
+                k += 1
+                continue
+            if tok.text.startswith("+") and not tok.text.startswith("++") and len(tok.text) > 1:
+                if "a" in tok.text[1:]:
+                    state.allexport = False
+                if tok.text.endswith("o"):
+                    if k + 1 < n and args[k + 1].text.lower().replace("_", "") == "allexport":
+                        state.allexport = False
+                    k += 2
+                    continue
+                k += 1
+                continue
+            break
+        return
+
+    if cmd_name == "unset":
+        is_func = False
+        while k < n:
+            tok = args[k]
+            if tok.is_redir:
+                k += 2
+                continue
+            if tok.text == "--":
+                k += 1
+                break
+            if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+                if "f" in tok.text[1:]:
+                    is_func = True
+                k += 1
+                continue
+            if tok.text.startswith("--"):
+                k += 1
+                continue
+            break
+        if is_func:
+            return
+        while k < n:
+            tok = args[k]
+            if tok.is_redir:
+                k += 2
+                continue
+            if tok.text in MIGRATE_CONSENT_ENV_VARS:
+                state.shell_migrate_vars.discard(tok.text)
+                state.exported_migrate_vars.discard(tok.text)
+                state.marked_for_export.discard(tok.text)
+            k += 1
+        return
+
+    if cmd_name == "export":
+        unexport = False
+        is_func = False
+        while k < n:
+            tok = args[k]
+            if tok.is_redir:
+                k += 2
+                continue
+            if tok.text == "--":
+                k += 1
+                break
+            if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+                if "n" in tok.text[1:]:
+                    unexport = True
+                if "f" in tok.text[1:]:
+                    is_func = True
+                k += 1
+                continue
+            if tok.text.startswith("--"):
+                k += 1
+                continue
+            break
+        if is_func:
+            return
+        while k < n:
+            tok = args[k]
+            if tok.is_redir:
+                k += 2
+                continue
+            m = ENV_ASSIGN_RE.match(tok.text)
+            if m:
+                _apply_var_assignment(
+                    state, m.group(1), m.group(2), force_export=not unexport, unexport=unexport
+                )
+            elif tok.text in MIGRATE_CONSENT_ENV_VARS:
+                if unexport:
+                    state.marked_for_export.discard(tok.text)
+                    state.exported_migrate_vars.discard(tok.text)
+                else:
+                    state.marked_for_export.add(tok.text)
+                    if tok.text in state.shell_migrate_vars:
+                        state.exported_migrate_vars.add(tok.text)
+            k += 1
+        return
+
+    if cmd_name in {"declare", "typeset"}:
+        exporting = False
+        unexport = False
+        is_func = False
+        while k < n:
+            tok = args[k]
+            if tok.is_redir:
+                k += 2
+                continue
+            if tok.text == "--":
+                k += 1
+                break
+            if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+                if "x" in tok.text[1:]:
+                    exporting = True
+                    unexport = False
+                if "f" in tok.text[1:] or "F" in tok.text[1:]:
+                    is_func = True
+                k += 1
+                continue
+            if tok.text.startswith("+") and not tok.text.startswith("++") and len(tok.text) > 1:
+                if "x" in tok.text[1:]:
+                    exporting = False
+                    unexport = True
+                k += 1
+                continue
+            if tok.text.startswith("--"):
+                k += 1
+                continue
+            break
+        if is_func:
+            return
+        while k < n:
+            tok = args[k]
+            if tok.is_redir:
+                k += 2
+                continue
+            m = ENV_ASSIGN_RE.match(tok.text)
+            if m:
+                _apply_var_assignment(
+                    state, m.group(1), m.group(2), force_export=exporting, unexport=unexport
+                )
+            elif tok.text in MIGRATE_CONSENT_ENV_VARS:
+                if unexport:
+                    state.marked_for_export.discard(tok.text)
+                    state.exported_migrate_vars.discard(tok.text)
+                elif exporting:
+                    state.marked_for_export.add(tok.text)
+                    if tok.text in state.shell_migrate_vars:
+                        state.exported_migrate_vars.add(tok.text)
+            k += 1
+
+
+def _segment_guard_reason(
+    tokens: list[Token], state: _GuardEnvState, depth: int = 0
+) -> str | None:
+    """Return a block reason if a shell command segment violates guard rules."""
+    toks = list(tokens)
     idx = 0
-    n = len(tokens)
+    leading_assigns: list[tuple[str, str]] = []
+    cmd_migrate_vars = set(state.exported_migrate_vars)
+    saw_wrapper = False
+    saw_external_wrapper = False
+    s_expansions = 0
 
     # Strip leading shell control keywords, redirections, env assignments, and wrappers.
-    while idx < n:
-        tok = tokens[idx]
+    while idx < len(toks):
+        tok = toks[idx]
         if tok.is_redir:
             idx += 2
             continue
         if not tok.quoted and tok.text in CONTROL_KEYWORDS:
             idx += 1
             continue
-        if tok.assign_prefix_unquoted:
+        if not saw_wrapper and tok.assign_prefix_unquoted:
+            m = ENV_ASSIGN_RE.match(tok.text)
+            if m:
+                name, val = m.group(1), m.group(2)
+                leading_assigns.append((name, val))
+                if name in MIGRATE_CONSENT_ENV_VARS:
+                    if val != "":
+                        cmd_migrate_vars.add(name)
+                    else:
+                        cmd_migrate_vars.discard(name)
             idx += 1
             continue
 
         base = os.path.basename(tok.text)
+        if tok.text == "builtin":
+            saw_wrapper = True
+            idx += 1
+            if idx < len(toks) and toks[idx].text == "--":
+                idx += 1
+            continue
+
         if base in WRAPPER_COMMANDS:
+            saw_wrapper = True
+            if base != "command":
+                saw_external_wrapper = True
             val_flags = WRAPPER_VALUE_FLAGS.get(base, set())
             idx += 1
-            while idx < n:
-                w = tokens[idx]
+            cmd_query_only = False
+            while idx < len(toks):
+                w = toks[idx]
                 if w.is_redir:
                     idx += 2
                     continue
                 if w.text == "--":
                     idx += 1
                     break
-                if base == "env" and ENV_ASSIGN_RE.match(w.text):
+                if (
+                    base == "command"
+                    and w.text.startswith("-")
+                    and not w.text.startswith("--")
+                    and any(c in w.text[1:] for c in ("v", "V"))
+                ):
+                    cmd_query_only = True
                     idx += 1
                     continue
+                if base == "env":
+                    if w.text in {"-i", "--ignore-environment", "-"}:
+                        cmd_migrate_vars.clear()
+                        idx += 1
+                        continue
+                    if w.text in {"-u", "--unset"}:
+                        if idx + 1 < len(toks):
+                            cmd_migrate_vars.discard(toks[idx + 1].text)
+                        idx += 2
+                        continue
+                    if w.text.startswith("-u") and len(w.text) > 2:
+                        cmd_migrate_vars.discard(w.text[2:])
+                        idx += 1
+                        continue
+                    if w.text.startswith("--unset="):
+                        cmd_migrate_vars.discard(w.text.split("=", 1)[1])
+                        idx += 1
+                        continue
+                    if (
+                        w.text in {"-S", "--split-string"}
+                        or w.text.startswith("--split-string=")
+                        or (w.text.startswith("-S") and len(w.text) > 2)
+                    ):
+                        if w.text in {"-S", "--split-string"}:
+                            s_val = toks[idx + 1].text if idx + 1 < len(toks) else None
+                            consume = 2
+                        elif w.text.startswith("--split-string="):
+                            s_val = w.text.split("=", 1)[1]
+                            consume = 1
+                        else:
+                            s_val = w.text[2:]
+                            consume = 1
+                        if s_val is not None and s_expansions < 2 and depth < 2:
+                            s_expansions += 1
+                            s_segs = split_shell_segments(s_val, depth=depth + 1)
+                            s_toks = [t for seg in s_segs for t in seg]
+                            toks[idx : idx + consume] = s_toks
+                            continue
+                        idx += consume
+                        continue
+                    if w.text == "--chdir":
+                        idx += 2
+                        continue
+                    if w.text.startswith("--chdir="):
+                        idx += 1
+                        continue
+                    m = ENV_ASSIGN_RE.match(w.text)
+                    if m:
+                        name, val = m.group(1), m.group(2)
+                        if name in MIGRATE_CONSENT_ENV_VARS:
+                            if val != "":
+                                cmd_migrate_vars.add(name)
+                            else:
+                                cmd_migrate_vars.discard(name)
+                        idx += 1
+                        continue
+                if base == "sudo":
+                    m = ENV_ASSIGN_RE.match(w.text)
+                    if m:
+                        name, val = m.group(1), m.group(2)
+                        if name in MIGRATE_CONSENT_ENV_VARS:
+                            if val != "":
+                                cmd_migrate_vars.add(name)
+                            else:
+                                cmd_migrate_vars.discard(name)
+                        idx += 1
+                        continue
                 if w.text in val_flags:
                     idx += 2
                     continue
@@ -774,13 +1090,22 @@ def _segment_invokes_bd_edit(tokens: list[Token], depth: int = 0) -> bool:
                     idx += 1
                     continue
                 break
+            if cmd_query_only:
+                return None
             continue
 
+        if not saw_external_wrapper and tok.text in {"export", "declare", "typeset", "unset", "set"}:
+            if not saw_wrapper and tok.text in {"export", "unset", "set"} and leading_assigns:
+                for name, val in leading_assigns:
+                    _apply_var_assignment(state, name, val)
+            _update_env_builtin(tok.text, toks[idx + 1 :], state)
+            return None
+
         if base in SHELL_COMMANDS and depth < 2:
-            # Check for `bash -c "bd edit ..."` (including combined flags like `-lc`)
+            # Check for `bash -c "bd ..."` (including combined flags like `-lc`)
             j = idx + 1
-            while j < n:
-                arg = tokens[j]
+            while j < len(toks):
+                arg = toks[j]
                 if arg.is_redir:
                     j += 2
                     continue
@@ -789,35 +1114,54 @@ def _segment_invokes_bd_edit(tokens: list[Token], depth: int = 0) -> bool:
                 if arg.text == "-c" or (
                     arg.text.startswith("-") and not arg.text.startswith("--") and "c" in arg.text[1:]
                 ):
-                    if j + 1 < n:
-                        return contains_interactive_bd_edit(tokens[j + 1].text, depth=depth + 1)
-                    return False
-                if arg.text in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}:
+                    k = j + 1
+                    while k < len(toks) and toks[k].is_redir:
+                        k += 2
+                    if k < len(toks) and toks[k].text == "--":
+                        k += 1
+                    if k < len(toks):
+                        return guard_block_reason(
+                            toks[k].text,
+                            depth=depth + 1,
+                            inherited_migrate_vars=frozenset(cmd_migrate_vars),
+                        )
+                    return None
+                if arg.text in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"} or (
+                    arg.text.startswith(("-", "+"))
+                    and not arg.text.startswith(("--", "++"))
+                    and arg.text.endswith(("o", "O"))
+                ):
                     j += 2
                     continue
                 if arg.text.startswith("-") or arg.text.startswith("+"):
                     j += 1
                     continue
                 break
-            return False
+            return None
 
         break
 
-    if idx >= n:
-        return False
+    if idx >= len(toks):
+        if not saw_wrapper and leading_assigns:
+            for name, val in leading_assigns:
+                _apply_var_assignment(state, name, val)
+        return None
 
-    if os.path.basename(tokens[idx].text) != "bd":
-        return False
+    if os.path.basename(toks[idx].text) != "bd":
+        return None
+
+    if cmd_migrate_vars:
+        return BD_MIGRATE_BLOCK_MESSAGE
 
     # Walk past `bd` global flags (and interspersed redirections) to find the subcommand.
     idx += 1
-    while idx < n:
-        tok = tokens[idx]
+    while idx < len(toks):
+        tok = toks[idx]
         if tok.is_redir:
             idx += 2
             continue
         if tok.text in {"-h", "--help"}:
-            return False
+            return None
         if tok.text == "--":
             idx += 1
             break
@@ -835,32 +1179,95 @@ def _segment_invokes_bd_edit(tokens: list[Token], depth: int = 0) -> bool:
             continue
         break
 
-    if idx >= n or tokens[idx].text != "edit":
-        return False
+    if idx >= len(toks):
+        return None
 
-    # Allow `bd edit --help` / `bd edit -h`.
-    rest = tokens[idx + 1 :]
-    k = 0
-    while k < len(rest):
-        tok = rest[k]
-        if tok.is_redir:
-            k += 2
-            continue
-        if tok.text == "--":
-            break
-        if tok.text in {"-h", "--help"}:
-            return False
-        k += 1
-    return True
+    subcmd = toks[idx].text
+    rest = toks[idx + 1 :]
+
+    if subcmd == "edit":
+        # Allow `bd edit --help` / `bd edit -h`.
+        k = 0
+        while k < len(rest):
+            tok = rest[k]
+            if tok.is_redir:
+                k += 2
+                continue
+            if tok.text == "--":
+                break
+            if tok.text in {"-h", "--help"}:
+                return None
+            if tok.text in BD_VALUE_FLAGS:
+                k += 2
+                continue
+            k += 1
+        return BD_EDIT_BLOCK_MESSAGE
+
+    if subcmd == "migrate":
+        saw_help = False
+        saw_force = False
+        first_pos: str | None = None
+        k = 0
+        while k < len(rest):
+            tok = rest[k]
+            if tok.is_redir:
+                k += 2
+                continue
+            if tok.text == "--":
+                break
+            if tok.text in {"-h", "--help"}:
+                saw_help = True
+                k += 1
+                continue
+            if tok.text == "--force":
+                saw_force = True
+                k += 1
+                continue
+            if tok.text.startswith("--force="):
+                val = tok.text.split("=", 1)[1].strip().lower()
+                if val not in {"false", "0", "f"}:
+                    saw_force = True
+                k += 1
+                continue
+            if tok.text in BD_VALUE_FLAGS:
+                k += 2
+                continue
+            if tok.text.startswith("-"):
+                k += 1
+                continue
+            if first_pos is None:
+                first_pos = tok.text
+            k += 1
+        if saw_help:
+            return None
+        if first_pos == "schema" or saw_force:
+            return BD_MIGRATE_BLOCK_MESSAGE
+        return None
+
+    return None
+
+
+def guard_block_reason(
+    command: str,
+    depth: int = 0,
+    inherited_migrate_vars: frozenset[str] = frozenset(),
+) -> str | None:
+    if not command or not command.strip():
+        return None
+    state = _GuardEnvState(
+        exported_migrate_vars=set(inherited_migrate_vars),
+        shell_migrate_vars=set(inherited_migrate_vars),
+        marked_for_export=set(inherited_migrate_vars),
+    )
+    for seg in split_shell_segments(command):
+        reason = _segment_guard_reason(seg, state, depth=depth)
+        if reason is not None:
+            return reason
+    return None
 
 
 def contains_interactive_bd_edit(command: str, depth: int = 0) -> bool:
-    if not command or not command.strip():
-        return False
-    for seg in split_shell_segments(command):
-        if _segment_invokes_bd_edit(seg, depth=depth):
-            return True
-    return False
+    return guard_block_reason(command, depth=depth) == BD_EDIT_BLOCK_MESSAGE
 
 
 def _extract_tool_and_command(event: dict[str, Any], agent: str) -> tuple[str, str]:
@@ -888,11 +1295,12 @@ def cmd_guard(agent: str) -> int:
     if tool_name and tool_name not in SHELL_TOOL_NAMES:
         return 0
 
-    if contains_interactive_bd_edit(command):
+    reason = guard_block_reason(command)
+    if reason is not None:
         if agent == "antigravity":
-            _emit_json({"decision": "deny", "reason": BD_EDIT_BLOCK_MESSAGE})
+            _emit_json({"decision": "deny", "reason": reason})
             return 0
-        sys.stderr.write(BD_EDIT_BLOCK_MESSAGE + "\n")
+        sys.stderr.write(reason + "\n")
         sys.stderr.flush()
         return 2
 

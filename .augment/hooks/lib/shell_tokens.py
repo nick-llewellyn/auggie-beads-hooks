@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Union
 
 ASSIGN_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?$")
 MAX_SUBST_DEPTH = 4
@@ -40,6 +41,24 @@ class Token:
     is_redir: bool = False
     assign_prefix_unquoted: bool = False
     single_quoted_dollar: bool = False
+
+
+@dataclass(frozen=True)
+class ShellOp:
+    """An unquoted shell control/grouping operator between simple commands."""
+
+    op: str
+
+
+@dataclass(frozen=True)
+class ShellSegment:
+    """A simple command segment with substitutions discovered at its lexical site."""
+
+    tokens: tuple[Token, ...]
+    substitutions: tuple[str, ...] = ()
+
+
+ShellItem = Union[ShellSegment, ShellOp]
 
 
 def _read_ansi_c_quote(text: str, pos: int) -> tuple[str, int]:
@@ -296,45 +315,54 @@ def _extract_heredoc_substitutions(body: str) -> list[str]:
     return subs
 
 
+def _consume_one_heredoc_body(
+    text: str, pos: int, delim: str, strip_tabs: bool, delim_quoted: bool
+) -> tuple[int, list[str]]:
+    """Advance `pos` past a single heredoc; return `(new_pos, nested_substitutions)`."""
+    n = len(text)
+    body_lines: list[str] = []
+    while pos < n:
+        nl = text.find("\n", pos)
+        if nl == -1:
+            line = text[pos:]
+            pos = n
+        else:
+            line = text[pos:nl]
+            pos = nl + 1
+        candidate = line.rstrip("\r")
+        if strip_tabs:
+            candidate = candidate.lstrip("\t")
+        if candidate == delim:
+            break
+        if not delim_quoted:
+            body_lines.append(line)
+    nested: list[str] = []
+    if not delim_quoted and body_lines:
+        nested.extend(_extract_heredoc_substitutions("\n".join(body_lines)))
+    return pos, nested
+
+
 def _consume_heredoc_bodies(
     text: str, pos: int, pending: list[tuple[str, bool, bool]]
 ) -> tuple[int, list[str]]:
     """Advance `pos` past queued heredocs; return `(new_pos, nested_substitutions)`."""
-    n = len(text)
     nested: list[str] = []
     for delim, strip_tabs, delim_quoted in pending:
-        body_lines: list[str] = []
-        while pos < n:
-            nl = text.find("\n", pos)
-            if nl == -1:
-                line = text[pos:]
-                pos = n
-            else:
-                line = text[pos:nl]
-                pos = nl + 1
-            candidate = line.rstrip("\r")
-            if strip_tabs:
-                candidate = candidate.lstrip("\t")
-            if candidate == delim:
-                break
-            if not delim_quoted:
-                body_lines.append(line)
-        if not delim_quoted and body_lines:
-            nested.extend(_extract_heredoc_substitutions("\n".join(body_lines)))
+        pos, subs = _consume_one_heredoc_body(text, pos, delim, strip_tabs, delim_quoted)
+        nested.extend(subs)
     return pos, nested
 
 
-def split_shell_segments(command: str, depth: int = 0) -> list[list[Token]]:
-    """Split `command` into lists of `Token` representing simple commands.
+def tokenize_shell_units(command: str) -> list[ShellItem]:
+    """Tokenize `command` into an ordered stream of `ShellSegment` and `ShellOp`.
 
-    Nested command substitutions (`$(...)`, backticks), process substitutions
-    (`<(...)`, `>(...)`), and substitutions inside `$((...))` or unquoted
-    heredocs are appended as their own command segments without splitting the
-    enclosing command.
+    Preserves unquoted shell control/grouping operators (`;`, `;;`, `\\n`,
+    `&&`, `||`, `|`, `&`, `(`, `)`) and attaches command/process/arithmetic/
+    heredoc substitutions to the `ShellSegment` at their lexical execution site.
     """
-    segments: list[list[Token]] = []
-    nested_commands: list[str] = []
+    items: list[ShellItem] = []
     cur_seg: list[Token] = []
+    cur_subs: list[str] = []
     cur_chars: list[str] = []
     in_token = False
     tok_quoted = False
@@ -343,7 +371,8 @@ def split_shell_segments(command: str, depth: int = 0) -> list[list[Token]]:
     single_quoted_dollar = False
     quote: str | None = None
 
-    pending_heredocs: list[tuple[str, bool, bool]] = []
+    # Each pending heredoc stores (delim, strip_tabs, delim_quoted, target_item_index_or_None).
+    pending_heredocs: list[list[object]] = []
     expect_heredoc_delim: bool | None = None  # None or strip_tabs bool
 
     i = 0
@@ -374,14 +403,19 @@ def split_shell_segments(command: str, depth: int = 0) -> list[list[Token]]:
             )
         )
         if expect_heredoc_delim is not None:
-            pending_heredocs.append((word, expect_heredoc_delim, quoted))
+            pending_heredocs.append([word, expect_heredoc_delim, quoted, None])
             expect_heredoc_delim = None
 
     def flush_seg() -> None:
         flush_tok()
-        if cur_seg:
-            segments.append(list(cur_seg))
+        if cur_seg or cur_subs:
+            seg_idx = len(items)
+            items.append(ShellSegment(tuple(cur_seg), tuple(cur_subs)))
             cur_seg.clear()
+            cur_subs.clear()
+            for hd in pending_heredocs:
+                if hd[3] is None:
+                    hd[3] = seg_idx
 
     def emit_redir(op: str, prefix_fd: str = "") -> None:
         nonlocal expect_heredoc_delim
@@ -418,18 +452,18 @@ def split_shell_segments(command: str, depth: int = 0) -> list[list[Token]]:
                 if command.startswith("$((", i):
                     raw, i, arith_subs = _read_arith_expansion(command, i)
                     cur_chars.append(raw)
-                    nested_commands.extend(arith_subs)
+                    cur_subs.extend(arith_subs)
                 else:
                     start = i
                     inner, i = _read_paren_subst(command, i)
                     cur_chars.append(command[start:i])
-                    nested_commands.append(inner)
+                    cur_subs.append(inner)
                 continue
             if ch == "`":
                 start = i
                 inner, i = _read_backtick(command, i)
                 cur_chars.append(command[start:i])
-                nested_commands.append(inner)
+                cur_subs.append(inner)
                 continue
             cur_chars.append(ch)
             i += 1
@@ -465,12 +499,12 @@ def split_shell_segments(command: str, depth: int = 0) -> list[list[Token]]:
             if command.startswith("$((", i):
                 raw, i, arith_subs = _read_arith_expansion(command, i)
                 cur_chars.append(raw)
-                nested_commands.extend(arith_subs)
+                cur_subs.extend(arith_subs)
             else:
                 start = i
                 inner, i = _read_paren_subst(command, i)
                 cur_chars.append(command[start:i])
-                nested_commands.append(inner)
+                cur_subs.append(inner)
             in_token = True
             continue
 
@@ -478,7 +512,7 @@ def split_shell_segments(command: str, depth: int = 0) -> list[list[Token]]:
             start = i
             inner, i = _read_backtick(command, i)
             cur_chars.append(command[start:i])
-            nested_commands.append(inner)
+            cur_subs.append(inner)
             in_token = True
             continue
 
@@ -487,7 +521,7 @@ def split_shell_segments(command: str, depth: int = 0) -> list[list[Token]]:
             start = i
             inner, i = _read_paren_subst(command, i)
             cur_chars.append(command[start:i])
-            nested_commands.append(inner)
+            cur_subs.append(inner)
             in_token = True
             continue
 
@@ -507,10 +541,27 @@ def split_shell_segments(command: str, depth: int = 0) -> list[list[Token]]:
 
         if ch == "\n":
             flush_seg()
+            items.append(ShellOp("\n"))
             i += 1
             if pending_heredocs:
-                i, heredoc_subs = _consume_heredoc_bodies(command, i, pending_heredocs)
-                nested_commands.extend(heredoc_subs)
+                for hd in pending_heredocs:
+                    delim, strip_tabs, delim_quoted, seg_idx = (
+                        str(hd[0]),
+                        bool(hd[1]),
+                        bool(hd[2]),
+                        hd[3],
+                    )
+                    i, hd_subs = _consume_one_heredoc_body(
+                        command, i, delim, strip_tabs, delim_quoted
+                    )
+                    if hd_subs:
+                        if isinstance(seg_idx, int) and isinstance(items[seg_idx], ShellSegment):
+                            orig = items[seg_idx]
+                            items[seg_idx] = ShellSegment(
+                                orig.tokens, orig.substitutions + tuple(hd_subs)
+                            )
+                        else:
+                            items.append(ShellSegment((), tuple(hd_subs)))
                 pending_heredocs.clear()
             continue
 
@@ -519,8 +570,19 @@ def split_shell_segments(command: str, depth: int = 0) -> list[list[Token]]:
             i += 1
             continue
 
-        if ch in {";", "(", ")"}:
+        if ch == ";":
             flush_seg()
+            if i + 1 < n and command[i + 1] == ";":
+                items.append(ShellOp(";;"))
+                i += 2
+            else:
+                items.append(ShellOp(";"))
+                i += 1
+            continue
+
+        if ch in {"(", ")"}:
+            flush_seg()
+            items.append(ShellOp(ch))
             i += 1
             continue
 
@@ -584,8 +646,10 @@ def split_shell_segments(command: str, depth: int = 0) -> list[list[Token]]:
         if ch in {"&", "|"}:
             flush_seg()
             if i + 1 < n and command[i + 1] == ch:
+                items.append(ShellOp(ch + ch))
                 i += 2
             else:
+                items.append(ShellOp(ch))
                 i += 1
             continue
 
@@ -598,6 +662,24 @@ def split_shell_segments(command: str, depth: int = 0) -> list[list[Token]]:
         i += 1
 
     flush_seg()
+    return items
+
+
+def split_shell_segments(command: str, depth: int = 0) -> list[list[Token]]:
+    """Split `command` into lists of `Token` representing simple commands.
+
+    Nested command substitutions (`$(...)`, backticks), process substitutions
+    (`<(...)`, `>(...)`), and substitutions inside `$((...))` or unquoted
+    heredocs are appended as their own command segments without splitting the
+    enclosing command.
+    """
+    segments: list[list[Token]] = []
+    nested_commands: list[str] = []
+    for item in tokenize_shell_units(command):
+        if isinstance(item, ShellSegment):
+            if item.tokens:
+                segments.append(list(item.tokens))
+            nested_commands.extend(item.substitutions)
 
     if depth < MAX_SUBST_DEPTH:
         for sub in nested_commands:

@@ -24,7 +24,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
-from shell_tokens import Token, split_shell_segments
+from shell_tokens import (
+    MAX_SUBST_DEPTH,
+    ShellItem,
+    ShellOp,
+    ShellSegment,
+    Token,
+    split_shell_segments,
+    tokenize_shell_units,
+)
 
 HOOK_LOCK_NAME = ".beads-hook.lock"
 
@@ -78,7 +86,13 @@ WRAPPER_COMMANDS = {"env", "command", "exec", "nohup", "time", "nice", "sudo"}
 SHELL_COMMANDS = {"sh", "bash", "zsh", "dash"}
 CONTROL_KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "{", "!", "coproc"}
 
-ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)$", re.DOTALL)
+SHELL_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$", re.DOTALL)
+
+PREFIX_COMPOUND_KEYWORDS = frozenset(
+    {"if", "then", "elif", "else", "while", "until", "do", "{", "!", "coproc"}
+)
+CLOSING_COMPOUND_KEYWORDS = frozenset({"fi", "done", "esac", "}"})
+HEADER_COMPOUND_KEYWORDS = frozenset({"for", "case"})
 
 MIGRATE_CONSENT_ENV_VARS = frozenset({"BD_ALLOW_MIGRATE", "BD_ALLOW_REMOTE_MIGRATE"})
 
@@ -750,18 +764,36 @@ class _GuardEnvState:
     marked_for_export: set[str]
     allexport: bool = False
 
+    def copy(self) -> _GuardEnvState:
+        return _GuardEnvState(
+            exported_migrate_vars=set(self.exported_migrate_vars),
+            shell_migrate_vars=set(self.shell_migrate_vars),
+            marked_for_export=set(self.marked_for_export),
+            allexport=self.allexport,
+        )
+
+    def join(self, other: _GuardEnvState) -> _GuardEnvState:
+        return _GuardEnvState(
+            exported_migrate_vars=self.exported_migrate_vars | other.exported_migrate_vars,
+            shell_migrate_vars=self.shell_migrate_vars | other.shell_migrate_vars,
+            marked_for_export=self.marked_for_export | other.marked_for_export,
+            allexport=self.allexport or other.allexport,
+        )
+
 
 def _apply_var_assignment(
     state: _GuardEnvState,
     name: str,
     val: str,
     *,
+    append: bool = False,
     force_export: bool = False,
     unexport: bool = False,
 ) -> None:
     if name not in MIGRATE_CONSENT_ENV_VARS:
         return
-    if val != "":
+    has_value = (val != "") or (append and name in state.shell_migrate_vars)
+    if has_value:
         state.shell_migrate_vars.add(name)
         if unexport:
             state.marked_for_export.discard(name)
@@ -774,7 +806,7 @@ def _apply_var_assignment(
         state.exported_migrate_vars.discard(name)
         if unexport:
             state.marked_for_export.discard(name)
-        elif force_export:
+        elif force_export or state.allexport:
             state.marked_for_export.add(name)
 
 
@@ -881,10 +913,15 @@ def _update_env_builtin(cmd_name: str, args: list[Token], state: _GuardEnvState)
             if tok.is_redir:
                 k += 2
                 continue
-            m = ENV_ASSIGN_RE.match(tok.text)
+            m = SHELL_ASSIGN_RE.match(tok.text)
             if m:
                 _apply_var_assignment(
-                    state, m.group(1), m.group(2), force_export=not unexport, unexport=unexport
+                    state,
+                    m.group(1),
+                    m.group(3),
+                    append=(m.group(2) == "+="),
+                    force_export=not unexport,
+                    unexport=unexport,
                 )
             elif tok.text in MIGRATE_CONSENT_ENV_VARS:
                 if unexport:
@@ -934,10 +971,15 @@ def _update_env_builtin(cmd_name: str, args: list[Token], state: _GuardEnvState)
             if tok.is_redir:
                 k += 2
                 continue
-            m = ENV_ASSIGN_RE.match(tok.text)
+            m = SHELL_ASSIGN_RE.match(tok.text)
             if m:
                 _apply_var_assignment(
-                    state, m.group(1), m.group(2), force_export=exporting, unexport=unexport
+                    state,
+                    m.group(1),
+                    m.group(3),
+                    append=(m.group(2) == "+="),
+                    force_export=exporting,
+                    unexport=unexport,
                 )
             elif tok.text in MIGRATE_CONSENT_ENV_VARS:
                 if unexport:
@@ -956,7 +998,7 @@ def _segment_guard_reason(
     """Return a block reason if a shell command segment violates guard rules."""
     toks = list(tokens)
     idx = 0
-    leading_assigns: list[tuple[str, str]] = []
+    leading_assigns: list[tuple[str, bool, str]] = []
     cmd_migrate_vars = set(state.exported_migrate_vars)
     saw_wrapper = False
     saw_external_wrapper = False
@@ -972,12 +1014,16 @@ def _segment_guard_reason(
             idx += 1
             continue
         if not saw_wrapper and tok.assign_prefix_unquoted:
-            m = ENV_ASSIGN_RE.match(tok.text)
+            m = SHELL_ASSIGN_RE.match(tok.text)
             if m:
-                name, val = m.group(1), m.group(2)
-                leading_assigns.append((name, val))
+                name, op, val = m.group(1), m.group(2), m.group(3)
+                is_append = op == "+="
+                leading_assigns.append((name, is_append, val))
                 if name in MIGRATE_CONSENT_ENV_VARS:
-                    if val != "":
+                    if val != "" or (
+                        is_append
+                        and (name in cmd_migrate_vars or name in state.shell_migrate_vars)
+                    ):
                         cmd_migrate_vars.add(name)
                     else:
                         cmd_migrate_vars.discard(name)
@@ -999,16 +1045,21 @@ def _segment_guard_reason(
             val_flags = WRAPPER_VALUE_FLAGS.get(base, set())
             idx += 1
             cmd_query_only = False
+            options_done = False
             while idx < len(toks):
                 w = toks[idx]
                 if w.is_redir:
                     idx += 2
                     continue
-                if w.text == "--":
+                if not options_done and w.text == "--":
                     idx += 1
+                    if base == "env":
+                        options_done = True
+                        continue
                     break
                 if (
-                    base == "command"
+                    not options_done
+                    and base == "command"
                     and w.text.startswith("-")
                     and not w.text.startswith("--")
                     and any(c in w.text[1:] for c in ("v", "V"))
@@ -1017,54 +1068,90 @@ def _segment_guard_reason(
                     idx += 1
                     continue
                 if base == "env":
-                    if w.text in {"-i", "--ignore-environment", "-"}:
-                        cmd_migrate_vars.clear()
-                        idx += 1
-                        continue
-                    if w.text in {"-u", "--unset"}:
-                        if idx + 1 < len(toks):
-                            cmd_migrate_vars.discard(toks[idx + 1].text)
-                        idx += 2
-                        continue
-                    if w.text.startswith("-u") and len(w.text) > 2:
-                        cmd_migrate_vars.discard(w.text[2:])
-                        idx += 1
-                        continue
-                    if w.text.startswith("--unset="):
-                        cmd_migrate_vars.discard(w.text.split("=", 1)[1])
-                        idx += 1
-                        continue
-                    if (
-                        w.text in {"-S", "--split-string"}
-                        or w.text.startswith("--split-string=")
-                        or (w.text.startswith("-S") and len(w.text) > 2)
-                    ):
-                        if w.text in {"-S", "--split-string"}:
-                            s_val = toks[idx + 1].text if idx + 1 < len(toks) else None
-                            consume = 2
-                        elif w.text.startswith("--split-string="):
-                            s_val = w.text.split("=", 1)[1]
-                            consume = 1
-                        else:
-                            s_val = w.text[2:]
-                            consume = 1
-                        if s_val is not None and s_expansions < 2 and depth < 2:
-                            s_expansions += 1
-                            s_segs = split_shell_segments(s_val, depth=depth + 1)
-                            s_toks = [t for seg in s_segs for t in seg]
-                            toks[idx : idx + consume] = s_toks
+                    if not options_done:
+                        if w.text in {"-i", "--ignore-environment", "-"}:
+                            cmd_migrate_vars.clear()
+                            idx += 1
                             continue
-                        idx += consume
+                        if w.text in {"-u", "--unset"}:
+                            if idx + 1 < len(toks):
+                                cmd_migrate_vars.discard(toks[idx + 1].text)
+                            idx += 2
+                            continue
+                        if w.text.startswith("-u") and len(w.text) > 2:
+                            cmd_migrate_vars.discard(w.text[2:])
+                            idx += 1
+                            continue
+                        if w.text.startswith("--unset="):
+                            cmd_migrate_vars.discard(w.text.split("=", 1)[1])
+                            idx += 1
+                            continue
+                        if (
+                            w.text in {"-S", "--split-string"}
+                            or w.text.startswith("--split-string=")
+                            or (w.text.startswith("-S") and len(w.text) > 2)
+                        ):
+                            if w.text in {"-S", "--split-string"}:
+                                s_val = toks[idx + 1].text if idx + 1 < len(toks) else None
+                                consume = 2
+                            elif w.text.startswith("--split-string="):
+                                s_val = w.text.split("=", 1)[1]
+                                consume = 1
+                            else:
+                                s_val = w.text[2:]
+                                consume = 1
+                            if s_val is not None and s_expansions < 2 and depth < MAX_SUBST_DEPTH:
+                                s_expansions += 1
+                                s_segs = split_shell_segments(s_val, depth=depth + 1)
+                                s_toks = [t for seg in s_segs for t in seg]
+                                toks[idx : idx + consume] = s_toks
+                                continue
+                            idx += consume
+                            continue
+                        if w.text == "--chdir":
+                            idx += 2
+                            continue
+                        if w.text.startswith("--chdir="):
+                            idx += 1
+                            continue
+                        if w.text in val_flags:
+                            idx += 2
+                            continue
+                        if w.text.startswith("-") and len(w.text) > 1:
+                            if not w.text.startswith("--"):
+                                if "i" in w.text[1:]:
+                                    cmd_migrate_vars.clear()
+                                if w.text.endswith("u"):
+                                    if idx + 1 < len(toks):
+                                        cmd_migrate_vars.discard(toks[idx + 1].text)
+                                    idx += 2
+                                    continue
+                                if w.text.endswith("C"):
+                                    idx += 2
+                                    continue
+                            idx += 1
+                            continue
+                    # POSIX `env` treats any operand containing `=` (even after `--`) as NAME=VALUE,
+                    # with no shell `+=` append semantics.
+                    if "=" in w.text and not w.text.startswith("="):
+                        name, val = w.text.split("=", 1)
+                        if name in MIGRATE_CONSENT_ENV_VARS:
+                            if val != "":
+                                cmd_migrate_vars.add(name)
+                            else:
+                                cmd_migrate_vars.discard(name)
+                        idx += 1
                         continue
-                    if w.text == "--chdir":
+                    break
+                if base == "sudo":
+                    if not options_done and w.text in val_flags:
                         idx += 2
                         continue
-                    if w.text.startswith("--chdir="):
+                    if not options_done and w.text.startswith("-") and len(w.text) > 1:
                         idx += 1
                         continue
-                    m = ENV_ASSIGN_RE.match(w.text)
-                    if m:
-                        name, val = m.group(1), m.group(2)
+                    if "=" in w.text and not w.text.startswith("="):
+                        name, val = w.text.split("=", 1)
                         if name in MIGRATE_CONSENT_ENV_VARS:
                             if val != "":
                                 cmd_migrate_vars.add(name)
@@ -1072,17 +1159,7 @@ def _segment_guard_reason(
                                 cmd_migrate_vars.discard(name)
                         idx += 1
                         continue
-                if base == "sudo":
-                    m = ENV_ASSIGN_RE.match(w.text)
-                    if m:
-                        name, val = m.group(1), m.group(2)
-                        if name in MIGRATE_CONSENT_ENV_VARS:
-                            if val != "":
-                                cmd_migrate_vars.add(name)
-                            else:
-                                cmd_migrate_vars.discard(name)
-                        idx += 1
-                        continue
+                    break
                 if w.text in val_flags:
                     idx += 2
                     continue
@@ -1096,13 +1173,16 @@ def _segment_guard_reason(
 
         if not saw_external_wrapper and tok.text in {"export", "declare", "typeset", "unset", "set"}:
             if not saw_wrapper and tok.text in {"export", "unset", "set"} and leading_assigns:
-                for name, val in leading_assigns:
-                    _apply_var_assignment(state, name, val)
+                for name, is_append, val in leading_assigns:
+                    _apply_var_assignment(state, name, val, append=is_append)
             _update_env_builtin(tok.text, toks[idx + 1 :], state)
             return None
 
-        if base in SHELL_COMMANDS and depth < 2:
-            # Check for `bash -c "bd ..."` (including combined flags like `-lc`)
+        if base in SHELL_COMMANDS and depth < MAX_SUBST_DEPTH:
+            # Check for `bash -c "bd ..."` (including combined flags like `-lc`, `-ac`,
+            # or options after `-c` like `bash -c -a "..."`).
+            saw_c = False
+            shell_allexport = False
             j = idx + 1
             while j < len(toks):
                 arg = toks[j]
@@ -1110,41 +1190,62 @@ def _segment_guard_reason(
                     j += 2
                     continue
                 if arg.text == "--":
+                    j += 1
                     break
-                if arg.text == "-c" or (
-                    arg.text.startswith("-") and not arg.text.startswith("--") and "c" in arg.text[1:]
-                ):
-                    k = j + 1
-                    while k < len(toks) and toks[k].is_redir:
-                        k += 2
-                    if k < len(toks) and toks[k].text == "--":
-                        k += 1
-                    if k < len(toks):
-                        return guard_block_reason(
-                            toks[k].text,
-                            depth=depth + 1,
-                            inherited_migrate_vars=frozenset(cmd_migrate_vars),
-                        )
-                    return None
-                if arg.text in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"} or (
+                if arg.text in {"-o", "+o"}:
+                    if (
+                        j + 1 < len(toks)
+                        and toks[j + 1].text.lower().replace("_", "") == "allexport"
+                    ):
+                        shell_allexport = arg.text == "-o"
+                    j += 2
+                    continue
+                if arg.text in {"-O", "+O", "--rcfile", "--init-file"}:
+                    j += 2
+                    continue
+                if (
                     arg.text.startswith(("-", "+"))
                     and not arg.text.startswith(("--", "++"))
-                    and arg.text.endswith(("o", "O"))
+                    and len(arg.text) > 1
                 ):
-                    j += 2
+                    enabling = arg.text.startswith("-")
+                    if enabling and "c" in arg.text[1:]:
+                        saw_c = True
+                    if "a" in arg.text[1:]:
+                        shell_allexport = enabling
+                    if arg.text.endswith(("o", "O")):
+                        if (
+                            arg.text.endswith("o")
+                            and j + 1 < len(toks)
+                            and toks[j + 1].text.lower().replace("_", "") == "allexport"
+                        ):
+                            shell_allexport = enabling
+                        j += 2
+                        continue
+                    j += 1
                     continue
                 if arg.text.startswith("-") or arg.text.startswith("+"):
                     j += 1
                     continue
                 break
+            if saw_c:
+                while j < len(toks) and toks[j].is_redir:
+                    j += 2
+                if j < len(toks):
+                    return guard_block_reason(
+                        toks[j].text,
+                        depth=depth + 1,
+                        inherited_migrate_vars=frozenset(cmd_migrate_vars),
+                        initial_allexport=shell_allexport,
+                    )
             return None
 
         break
 
     if idx >= len(toks):
         if not saw_wrapper and leading_assigns:
-            for name, val in leading_assigns:
-                _apply_var_assignment(state, name, val)
+            for name, is_append, val in leading_assigns:
+                _apply_var_assignment(state, name, val, append=is_append)
         return None
 
     if os.path.basename(toks[idx].text) != "bd":
@@ -1247,10 +1348,404 @@ def _segment_guard_reason(
     return None
 
 
+def _normalize_shell_items(items: list[ShellItem]) -> list[ShellItem]:
+    """Peel leading unquoted compound keywords from segments into `ShellOp` markers."""
+    out: list[ShellItem] = []
+    for item in items:
+        if isinstance(item, ShellOp):
+            out.append(item)
+            continue
+        toks = list(item.tokens)
+        subs = item.substitutions
+        while toks and not toks[0].quoted:
+            kw = toks[0].text
+            if kw in PREFIX_COMPOUND_KEYWORDS:
+                out.append(ShellOp(kw))
+                toks = toks[1:]
+                continue
+            if kw in CLOSING_COMPOUND_KEYWORDS:
+                out.append(ShellOp(kw))
+                toks = toks[1:]
+                break
+            if kw in HEADER_COMPOUND_KEYWORDS:
+                out.append(ShellOp(kw))
+                toks = toks[1:]
+                if toks or subs:
+                    out.append(ShellSegment(tuple(toks), subs))
+                toks = []
+                subs = ()
+                break
+            break
+        if toks or subs:
+            out.append(ShellSegment(tuple(toks), subs))
+    return out
+
+
+def _is_redirect_only_segment(seg: ShellSegment) -> bool:
+    """Return True if `seg` contains only redirections (e.g. after `)`, `fi`, `}`)."""
+    if not seg.tokens:
+        return True
+    k = 0
+    while k < len(seg.tokens):
+        if seg.tokens[k].is_redir:
+            k += 2
+            continue
+        return False
+    return True
+
+
+class _GuardFlowEvaluator:
+    """Flow-sensitive guard evaluator over normalized `ShellItem` streams.
+
+    Preserves subshell (`(...)`), pipeline (`|`), background (`&`), AND/OR
+    (`&&`/`||`), compound-branch (`if`/`while`/`until`/`for`/`case`/`{...}`),
+    and lexical command-substitution boundaries so clearing operations never
+    discard parent-shell state unless they definitely execute in the parent.
+    """
+
+    def __init__(self, items: list[ShellItem], depth: int) -> None:
+        self.items = items
+        self.depth = depth
+        self.pos = 0
+
+    def _peek(self) -> ShellItem | None:
+        if self.pos < len(self.items):
+            return self.items[self.pos]
+        return None
+
+    def _peek_op(self) -> str | None:
+        item = self._peek()
+        return item.op if isinstance(item, ShellOp) else None
+
+    def _skip_newlines(self) -> None:
+        while self._peek_op() == "\n":
+            self.pos += 1
+
+    def _eval_subs(self, subs: tuple[str, ...], state: _GuardEnvState) -> str | None:
+        if self.depth >= MAX_SUBST_DEPTH:
+            return None
+        for sub in subs:
+            if sub.strip():
+                reason = _eval_command_string(sub, state.copy(), depth=self.depth + 1)
+                if reason is not None:
+                    return reason
+        return None
+
+    def _consume_trailing_redirs(self, state: _GuardEnvState) -> str | None:
+        while self.pos < len(self.items):
+            item = self.items[self.pos]
+            if isinstance(item, ShellSegment) and _is_redirect_only_segment(item):
+                self.pos += 1
+                reason = self._eval_subs(item.substitutions, state)
+                if reason is not None:
+                    return reason
+                continue
+            break
+        return None
+
+    def eval_list(
+        self, state: _GuardEnvState, stop_ops: frozenset[str] = frozenset()
+    ) -> tuple[str | None, _GuardEnvState]:
+        while self.pos < len(self.items):
+            while self._peek_op() in {";", "\n"}:
+                self.pos += 1
+            if self.pos >= len(self.items):
+                break
+            op = self._peek_op()
+            if op in stop_ops:
+                break
+            start_pos = self.pos
+            reason, out_state = self._eval_and_or(state)
+            if reason is not None:
+                return reason, state
+            if self._peek_op() == "&":
+                # Background job runs in a subshell; discard its state mutations.
+                self.pos += 1
+            else:
+                state = out_state
+                if self._peek_op() in {";", "\n"}:
+                    self.pos += 1
+            if self.pos == start_pos:
+                # Defensive progress guard on unexpected/unmatched operators.
+                self.pos += 1
+        return None, state
+
+    def _eval_and_or(self, state: _GuardEnvState) -> tuple[str | None, _GuardEnvState]:
+        reason, s0 = self._eval_pipeline(state.copy())
+        if reason is not None:
+            return reason, state
+        on_success = s0.copy()
+        on_failure = s0.copy()
+        while self._peek_op() in {"&&", "||"}:
+            op = self._peek_op()
+            self.pos += 1
+            self._skip_newlines()
+            if op == "&&":
+                reason, sp = self._eval_pipeline(on_success.copy())
+                if reason is not None:
+                    return reason, state
+                on_success = sp
+                on_failure = on_failure.join(sp)
+            else:
+                reason, sp = self._eval_pipeline(on_failure.copy())
+                if reason is not None:
+                    return reason, state
+                on_success = on_success.join(sp)
+                on_failure = sp
+        return None, on_success.join(on_failure)
+
+    def _eval_pipeline(self, state: _GuardEnvState) -> tuple[str | None, _GuardEnvState]:
+        self._skip_newlines()
+        is_coproc = False
+        while self._peek_op() in {"!", "coproc"}:
+            if self._peek_op() == "coproc":
+                is_coproc = True
+            self.pos += 1
+            self._skip_newlines()
+
+        reason, first_state = self._eval_command(state.copy())
+        if reason is not None:
+            return reason, state
+        if self._peek_op() != "|":
+            return None, (state if is_coproc else first_state)
+
+        last_state = first_state
+        while self._peek_op() == "|":
+            self.pos += 1
+            self._skip_newlines()
+            reason, stage_state = self._eval_command(state.copy())
+            if reason is not None:
+                return reason, state
+            last_state = stage_state
+        # Pipeline stages run in subshells on bash/sh (last stage may run in-shell
+        # under zsh or bash lastpipe): never clear parent state, but keep additions.
+        return None, (state if is_coproc else state.join(last_state))
+
+    def _eval_command(self, state: _GuardEnvState) -> tuple[str | None, _GuardEnvState]:
+        self._skip_newlines()
+        item = self._peek()
+        if item is None:
+            return None, state
+
+        if isinstance(item, ShellOp):
+            op = item.op
+            if op == "(":
+                self.pos += 1
+                reason, _ = self.eval_list(state.copy(), stop_ops=frozenset({")"}))
+                if reason is not None:
+                    return reason, state
+                if self._peek_op() == ")":
+                    self.pos += 1
+                redir_reason = self._consume_trailing_redirs(state)
+                return redir_reason, state
+
+            if op == "{":
+                self.pos += 1
+                reason, out = self.eval_list(state, stop_ops=frozenset({"}"}))
+                if reason is not None:
+                    return reason, state
+                if self._peek_op() == "}":
+                    self.pos += 1
+                redir_reason = self._consume_trailing_redirs(out)
+                return redir_reason, out
+
+            if op == "if":
+                self.pos += 1
+                cond_state = state.copy()
+                branch_exits: list[_GuardEnvState] = []
+                saw_else = False
+                while self.pos < len(self.items):
+                    reason, after_cond = self.eval_list(
+                        cond_state, stop_ops=frozenset({"then", "fi"})
+                    )
+                    if reason is not None:
+                        return reason, state
+                    if self._peek_op() == "then":
+                        self.pos += 1
+                        reason, branch_out = self.eval_list(
+                            after_cond.copy(), stop_ops=frozenset({"elif", "else", "fi"})
+                        )
+                        if reason is not None:
+                            return reason, state
+                        branch_exits.append(branch_out)
+                    if self._peek_op() == "elif":
+                        self.pos += 1
+                        cond_state = after_cond.copy()
+                        continue
+                    if self._peek_op() == "else":
+                        self.pos += 1
+                        saw_else = True
+                        reason, else_out = self.eval_list(
+                            after_cond.copy(), stop_ops=frozenset({"fi"})
+                        )
+                        if reason is not None:
+                            return reason, state
+                        branch_exits.append(else_out)
+                        break
+                    if not saw_else:
+                        branch_exits.append(after_cond)
+                    break
+                if self._peek_op() == "fi":
+                    self.pos += 1
+                out = branch_exits[0] if branch_exits else state.copy()
+                for b in branch_exits[1:]:
+                    out = out.join(b)
+                redir_reason = self._consume_trailing_redirs(out)
+                return redir_reason, out
+
+            if op in {"while", "until"}:
+                self.pos += 1
+                cond_start = self.pos
+                reason, after_cond = self.eval_list(
+                    state.copy(), stop_ops=frozenset({"do", "done"})
+                )
+                if reason is not None:
+                    return reason, state
+                out = after_cond.copy()
+                if self._peek_op() == "do":
+                    self.pos += 1
+                    reason, body_out = self.eval_list(
+                        after_cond.copy(), stop_ops=frozenset({"done"})
+                    )
+                    if reason is not None:
+                        return reason, state
+                    loop_end = self.pos
+                    out = after_cond.join(body_out)
+                    if out != after_cond:
+                        self.pos = cond_start
+                        reason, after_cond2 = self.eval_list(
+                            out.copy(), stop_ops=frozenset({"do", "done"})
+                        )
+                        if reason is not None:
+                            return reason, state
+                        if self._peek_op() == "do":
+                            self.pos += 1
+                            reason, body_out2 = self.eval_list(
+                                after_cond2.copy(), stop_ops=frozenset({"done"})
+                            )
+                            if reason is not None:
+                                return reason, state
+                            out = out.join(after_cond2).join(body_out2)
+                        self.pos = loop_end
+                if self._peek_op() == "done":
+                    self.pos += 1
+                redir_reason = self._consume_trailing_redirs(out)
+                return redir_reason, out
+
+            if op == "for":
+                self.pos += 1
+                while self.pos < len(self.items) and self._peek_op() not in {"do", "done"}:
+                    hdr = self.items[self.pos]
+                    self.pos += 1
+                    if isinstance(hdr, ShellSegment):
+                        reason = self._eval_subs(hdr.substitutions, state)
+                        if reason is not None:
+                            return reason, state
+                out = state.copy()
+                if self._peek_op() == "do":
+                    self.pos += 1
+                    body_start = self.pos
+                    reason, body_out = self.eval_list(state.copy(), stop_ops=frozenset({"done"}))
+                    if reason is not None:
+                        return reason, state
+                    body_end = self.pos
+                    out = state.join(body_out)
+                    if out != state:
+                        self.pos = body_start
+                        reason, body_out2 = self.eval_list(
+                            out.copy(), stop_ops=frozenset({"done"})
+                        )
+                        if reason is not None:
+                            return reason, state
+                        out = out.join(body_out2)
+                        self.pos = body_end
+                if self._peek_op() == "done":
+                    self.pos += 1
+                redir_reason = self._consume_trailing_redirs(out)
+                return redir_reason, out
+
+            if op == "case":
+                self.pos += 1
+                entry = state.copy()
+                out = entry.copy()
+                if self.pos < len(self.items) and isinstance(self.items[self.pos], ShellSegment):
+                    hdr_seg = self.items[self.pos]
+                    self.pos += 1
+                    reason = self._eval_subs(hdr_seg.substitutions, entry)
+                    if reason is not None:
+                        return reason, state
+                while self.pos < len(self.items) and self._peek_op() != "esac":
+                    while self.pos < len(self.items) and self._peek_op() not in {")", "esac"}:
+                        pat = self.items[self.pos]
+                        self.pos += 1
+                        if isinstance(pat, ShellSegment):
+                            reason = self._eval_subs(pat.substitutions, entry)
+                            if reason is not None:
+                                return reason, state
+                    if self._peek_op() == ")":
+                        self.pos += 1
+                        reason, arm_out = self.eval_list(
+                            entry.copy(), stop_ops=frozenset({";;", "esac"})
+                        )
+                        if reason is not None:
+                            return reason, state
+                        out = out.join(arm_out)
+                        if self._peek_op() == ";;":
+                            self.pos += 1
+                    else:
+                        break
+                if self._peek_op() == "esac":
+                    self.pos += 1
+                redir_reason = self._consume_trailing_redirs(out)
+                return redir_reason, out
+
+            # Unexpected/unmatched operator in command position: do not stall.
+            return None, state
+
+        # Simple command segment (or POSIX `name() compound` function definition).
+        seg = item
+        self.pos += 1
+        if (
+            len(seg.tokens) == 1
+            and not seg.substitutions
+            and self.pos + 1 < len(self.items)
+            and self.items[self.pos] == ShellOp("(")
+            and self.items[self.pos + 1] == ShellOp(")")
+        ):
+            self.pos += 2
+            self._skip_newlines()
+            reason, fn_out = self._eval_command(state.copy())
+            if reason is not None:
+                return reason, state
+            return None, state.join(fn_out)
+
+        reason = self._eval_subs(seg.substitutions, state)
+        if reason is not None:
+            return reason, state
+
+        if seg.tokens:
+            reason = _segment_guard_reason(list(seg.tokens), state, depth=self.depth)
+            if reason is not None:
+                return reason, state
+        return None, state
+
+
+def _eval_command_string(
+    command: str, initial_state: _GuardEnvState, depth: int = 0
+) -> str | None:
+    if not command or not command.strip():
+        return None
+    items = _normalize_shell_items(tokenize_shell_units(command))
+    evaluator = _GuardFlowEvaluator(items, depth=depth)
+    reason, _ = evaluator.eval_list(initial_state)
+    return reason
+
+
 def guard_block_reason(
     command: str,
     depth: int = 0,
     inherited_migrate_vars: frozenset[str] = frozenset(),
+    initial_allexport: bool = False,
 ) -> str | None:
     if not command or not command.strip():
         return None
@@ -1258,12 +1753,9 @@ def guard_block_reason(
         exported_migrate_vars=set(inherited_migrate_vars),
         shell_migrate_vars=set(inherited_migrate_vars),
         marked_for_export=set(inherited_migrate_vars),
+        allexport=initial_allexport,
     )
-    for seg in split_shell_segments(command):
-        reason = _segment_guard_reason(seg, state, depth=depth)
-        if reason is not None:
-            return reason
-    return None
+    return _eval_command_string(command, state, depth=depth)
 
 
 def contains_interactive_bd_edit(command: str, depth: int = 0) -> bool:

@@ -684,6 +684,17 @@ class TestGuardHook(HookTestBase):
         "f() { f; }; f",
         'set -a; result=$(bd status) BD_ALLOW_MIGRATE=1',
         'export BD_ALLOW_MIGRATE=1; BD_ALLOW_MIGRATE= result=$(bd status)',
+        # `env -S` comments/quotes, function locals, and `return` (allowed)
+        "env -S 'echo hi # bd migrate schema'",
+        'env -S \'echo "bd\\_migrate\\_schema"\'',
+        "f() { local -x BD_ALLOW_MIGRATE=1; }; f; bd status",
+        "f() { local -x BD_ALLOW_MIGRATE=1; return; }; f; bd status",
+        "export BD_ALLOW_MIGRATE=1; f() { local BD_ALLOW_MIGRATE; bd status; }; f",
+        "export BD_ALLOW_MIGRATE=1; f() { declare -g BD_ALLOW_MIGRATE=; }; f; bd status",
+        "export BD_ALLOW_MIGRATE=1; f() { local -r BD_ALLOW_MIGRATE=; }; f; unset BD_ALLOW_MIGRATE; bd status",
+        "export BD_ALLOW_MIGRATE=1; f() { unset BD_ALLOW_MIGRATE; return; }; f; bd status",
+        "export BD_ALLOW_MIGRATE=1; f() { (return); unset BD_ALLOW_MIGRATE; }; f; bd status",
+        "export BD_ALLOW_MIGRATE=1; f() { return & unset BD_ALLOW_MIGRATE; }; f; bd status",
         "export BD_ALLOW_MIGRATE=1; export -n BD_ALLOW_MIGRATE; bd status",
         "BD_ALLOW_MIGRATE= bd status",
         'BD_ALLOW_MIGRATE="" bd status',
@@ -874,6 +885,32 @@ class TestGuardHook(HookTestBase):
         'set -a; BD_ALLOW_MIGRATE=1 result=$(bd status)',
         'set -a; BD_ALLOW_MIGRATE=1 >"$(bd status)"',
         'export BD_ALLOW_MIGRATE=1; BD_ALLOW_MIGRATE=$(bd status)',
+        # `env -S` escaping/splitting rules
+        r"env -S 'bd\_migrate\_schema'",
+        r"env -S 'BD_ALLOW_MIGRATE=1\_bd\_status'",
+        r"env -S 'bd migrate schema \c echo ignored'",
+        r"env --split-string='bd\_migrate\_schema'",
+        # `local` declarations and function-local scoping
+        "f() { local -x BD_ALLOW_MIGRATE=1; bd status; }; f",
+        "f() { local BD_ALLOW_MIGRATE=1; export BD_ALLOW_MIGRATE; bd status; }; f",
+        "f() { local BD_ALLOW_MIGRATE=1; local BD_ALLOW_MIGRATE; export BD_ALLOW_MIGRATE; bd status; }; f",
+        "f() { if cond; then local -x BD_ALLOW_MIGRATE=1; else export BD_ALLOW_MIGRATE=1; fi; }; f; bd status",
+        "f() { declare -g -x BD_ALLOW_MIGRATE=1; }; f; bd status",
+        "export BD_ALLOW_MIGRATE=1; f() { declare BD_ALLOW_MIGRATE=; }; f; bd status",
+        "export BD_ALLOW_MIGRATE=1; f() { typeset BD_ALLOW_MIGRATE=; }; f; bd status",
+        "export BD_ALLOW_MIGRATE=1; f() { local BD_ALLOW_MIGRATE; unset BD_ALLOW_MIGRATE; }; f; bd status",
+        "export BD_ALLOW_MIGRATE=1; f() { if cond; then local BD_ALLOW_MIGRATE=; else unset BD_ALLOW_MIGRATE; fi; }; f; bd status",
+        "export BD_ALLOW_MIGRATE=1; g() { local BD_ALLOW_MIGRATE=; }; f() { g; bd status; }; f",
+        # Finite acyclic function chains beyond substitution depth
+        "f1() { f2; }; f2() { f3; }; f3() { f4; }; f4() { f5; }; f5() { bd migrate schema; }; f1",
+        "f1() { f2; }; f2() { f3; }; f3() { f4; }; f4() { f5; }; f5() { bd status; }; export BD_ALLOW_MIGRATE=1; f1",
+        # Function `return` paths (unconditional and conditional)
+        "f() { return; unset BD_ALLOW_MIGRATE; }; export BD_ALLOW_MIGRATE=1; f; bd status",
+        "f() { cond && return; unset BD_ALLOW_MIGRATE; }; export BD_ALLOW_MIGRATE=1; f; bd status",
+        "f() { if cond; then return; fi; unset BD_ALLOW_MIGRATE; }; export BD_ALLOW_MIGRATE=1; f; bd status",
+        "f() { if cond; then return; else return; fi; unset BD_ALLOW_MIGRATE; }; export BD_ALLOW_MIGRATE=1; f; bd status",
+        "f() { export BD_ALLOW_MIGRATE=1; return; unset BD_ALLOW_MIGRATE; }; f; bd status",
+        'f() { return "$(bd status)"; }; export BD_ALLOW_MIGRATE=1; f',
     ]
 
     def test_auggie_blocks_interactive_bd_edit(self) -> None:

@@ -42,6 +42,8 @@ class Token:
     assign_prefix_unquoted: bool = False
     single_quoted_dollar: bool = False
     substitutions: tuple[str, ...] = ()
+    parts: tuple[tuple[str, str], ...] = ()
+    arith_exprs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,8 @@ class ShellSegment:
     substitutions: tuple[str, ...] = ()
     heredoc_substitutions: tuple[str, ...] = ()
     heredoc_bodies: tuple[str, ...] = ()
+    heredoc_quoted: tuple[bool, ...] = ()
+    arith_exprs: tuple[str, ...] = ()
 
 
 ShellItem = Union[ShellSegment, ShellOp]
@@ -175,6 +179,84 @@ def _read_arith_expansion(text: str, pos: int) -> tuple[str, int, list[str]]:
             continue
         i += 1
     return text[pos:i], i, nested
+
+
+def _try_read_arith_command(text: str, pos: int) -> tuple[str, int, list[str]] | None:
+    """Try to read a standalone Bash `(( ... ))` arithmetic command starting at `pos`.
+
+    Returns `(expr, end_pos, nested_substitutions)` or `None` if the construct is
+    nested subshells (e.g. `((cmd1); (cmd2))` or `(((...)))`).
+    """
+    n = len(text)
+    if not text.startswith("((", pos) or text.startswith("(((", pos):
+        return None
+    i = pos + 2
+    depth = 2
+    nested: list[str] = []
+    quote: str | None = None
+    while i < n and depth > 1:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                if text.startswith("$((", i):
+                    _, i, inner_subs = _read_arith_expansion(text, i)
+                    nested.extend(inner_subs)
+                else:
+                    inner, i = _read_paren_subst(text, i)
+                    nested.append(inner)
+                continue
+            if ch == "`":
+                inner, i = _read_backtick(text, i)
+                nested.append(inner)
+                continue
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            i += 1
+            continue
+        if ch == ";":
+            return None
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            if text.startswith("$((", i):
+                _, i, inner_subs = _read_arith_expansion(text, i)
+                nested.extend(inner_subs)
+            else:
+                inner, i = _read_paren_subst(text, i)
+                nested.append(inner)
+            continue
+        if ch == "`":
+            inner, i = _read_backtick(text, i)
+            nested.append(inner)
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            i += 1
+            continue
+        i += 1
+    if depth == 1 and i < n and text[i] == ")":
+        expr = text[pos + 2 : i - 1]
+        return expr, i + 1, nested
+    return None
 
 
 def _read_paren_subst(text: str, pos: int) -> tuple[str, int]:
@@ -367,7 +449,10 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
     cur_seg: list[Token] = []
     cur_subs: list[str] = []
     cur_tok_subs: list[str] = []
+    cur_ariths: list[str] = []
+    cur_tok_ariths: list[str] = []
     cur_chars: list[str] = []
+    cur_parts: list[list[str]] = []  # [[kind, text], ...] with kind in {"u", "d", "s"}
     in_token = False
     tok_quoted = False
     saw_quote_before_eq = False
@@ -382,6 +467,12 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
     i = 0
     n = len(command)
 
+    def add_part(fragment: str, kind: str) -> None:
+        if cur_parts and cur_parts[-1][0] == kind:
+            cur_parts[-1][1] += fragment
+        else:
+            cur_parts.append([kind, fragment])
+
     def flush_tok() -> None:
         nonlocal in_token, tok_quoted, saw_quote_before_eq, assign_unquoted
         nonlocal single_quoted_dollar, expect_heredoc_delim
@@ -391,6 +482,10 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
         cur_chars.clear()
         tok_subs = tuple(cur_tok_subs)
         cur_tok_subs.clear()
+        tok_ariths = tuple(cur_tok_ariths)
+        cur_tok_ariths.clear()
+        tok_parts = tuple((frag, kind) for kind, frag in cur_parts)
+        cur_parts.clear()
         quoted = tok_quoted
         assign_ok = assign_unquoted
         sq_dollar = single_quoted_dollar
@@ -407,6 +502,8 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                 assign_prefix_unquoted=assign_ok,
                 single_quoted_dollar=sq_dollar,
                 substitutions=tok_subs,
+                parts=tok_parts,
+                arith_exprs=tok_ariths,
             )
         )
         if expect_heredoc_delim is not None:
@@ -415,11 +512,18 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
 
     def flush_seg() -> None:
         flush_tok()
-        if cur_seg or cur_subs:
+        if cur_seg or cur_subs or cur_ariths:
             seg_idx = len(items)
-            items.append(ShellSegment(tuple(cur_seg), tuple(cur_subs)))
+            items.append(
+                ShellSegment(
+                    tuple(cur_seg),
+                    tuple(cur_subs),
+                    arith_exprs=tuple(cur_ariths),
+                )
+            )
             cur_seg.clear()
             cur_subs.clear()
+            cur_ariths.clear()
             for hd in pending_heredocs:
                 if hd[3] is None:
                     hd[3] = seg_idx
@@ -440,6 +544,7 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                 if ch == "$":
                     single_quoted_dollar = True
                 cur_chars.append(ch)
+                add_part(ch, "s")
             i += 1
             continue
 
@@ -449,6 +554,7 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                     single_quoted_dollar = True
                 if command[i + 1] != "\n":
                     cur_chars.append(command[i + 1])
+                    add_part(command[i + 1], "s")
                 i += 2
                 continue
             if ch == '"':
@@ -459,23 +565,33 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                 if command.startswith("$((", i):
                     raw, i, arith_subs = _read_arith_expansion(command, i)
                     cur_chars.append(raw)
+                    add_part(raw, "d")
                     cur_subs.extend(arith_subs)
                     cur_tok_subs.extend(arith_subs)
+                    if len(raw) >= 5 and raw.startswith("$((") and raw.endswith("))"):
+                        expr_body = raw[3:-2]
+                        cur_ariths.append(expr_body)
+                        cur_tok_ariths.append(expr_body)
                 else:
                     start = i
                     inner, i = _read_paren_subst(command, i)
-                    cur_chars.append(command[start:i])
+                    raw_sub = command[start:i]
+                    cur_chars.append(raw_sub)
+                    add_part(raw_sub, "d")
                     cur_subs.append(inner)
                     cur_tok_subs.append(inner)
                 continue
             if ch == "`":
                 start = i
                 inner, i = _read_backtick(command, i)
-                cur_chars.append(command[start:i])
+                raw_bt = command[start:i]
+                cur_chars.append(raw_bt)
+                add_part(raw_bt, "d")
                 cur_subs.append(inner)
                 cur_tok_subs.append(inner)
                 continue
             cur_chars.append(ch)
+            add_part(ch, "d")
             i += 1
             continue
 
@@ -489,6 +605,7 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
             if command[i + 1] == "$":
                 single_quoted_dollar = True
             cur_chars.append(command[i + 1])
+            add_part(command[i + 1], "s")
             in_token = True
             tok_quoted = True
             i += 2
@@ -501,6 +618,7 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
             if "$" in frag:
                 single_quoted_dollar = True
             cur_chars.append(frag)
+            add_part(frag, "s")
             in_token = True
             tok_quoted = True
             continue
@@ -509,12 +627,19 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
             if command.startswith("$((", i):
                 raw, i, arith_subs = _read_arith_expansion(command, i)
                 cur_chars.append(raw)
+                add_part(raw, "u")
                 cur_subs.extend(arith_subs)
                 cur_tok_subs.extend(arith_subs)
+                if len(raw) >= 5 and raw.startswith("$((") and raw.endswith("))"):
+                    expr_body = raw[3:-2]
+                    cur_ariths.append(expr_body)
+                    cur_tok_ariths.append(expr_body)
             else:
                 start = i
                 inner, i = _read_paren_subst(command, i)
-                cur_chars.append(command[start:i])
+                raw_sub = command[start:i]
+                cur_chars.append(raw_sub)
+                add_part(raw_sub, "u")
                 cur_subs.append(inner)
                 cur_tok_subs.append(inner)
             in_token = True
@@ -523,7 +648,9 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
         if ch == "`":
             start = i
             inner, i = _read_backtick(command, i)
-            cur_chars.append(command[start:i])
+            raw_bt = command[start:i]
+            cur_chars.append(raw_bt)
+            add_part(raw_bt, "u")
             cur_subs.append(inner)
             cur_tok_subs.append(inner)
             in_token = True
@@ -533,7 +660,9 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
         if ch in {"<", ">"} and i + 1 < n and command[i + 1] == "(":
             start = i
             inner, i = _read_paren_subst(command, i)
-            cur_chars.append(command[start:i])
+            raw_ps = command[start:i]
+            cur_chars.append(raw_ps)
+            add_part(raw_ps, "u")
             cur_subs.append(inner)
             cur_tok_subs.append(inner)
             in_token = True
@@ -543,6 +672,7 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
             if not assign_unquoted:
                 saw_quote_before_eq = True
             quote = ch
+            add_part("", "s" if ch == "'" else "d")
             in_token = True
             tok_quoted = True
             i += 1
@@ -575,6 +705,8 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                             orig.substitutions + tuple(hd_subs),
                             orig.heredoc_substitutions + tuple(hd_subs),
                             orig.heredoc_bodies + (hd_body,),
+                            orig.heredoc_quoted + (delim_quoted,),
+                            orig.arith_exprs,
                         )
                     elif hd_body or hd_subs:
                         items.append(
@@ -583,6 +715,7 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                                 tuple(hd_subs),
                                 tuple(hd_subs),
                                 (hd_body,) if hd_body else (),
+                                (delim_quoted,) if hd_body else (),
                             )
                         )
                 pending_heredocs.clear()
@@ -609,6 +742,19 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                 i += 1
             continue
 
+        if ch == "(" and not in_token and not cur_seg:
+            arith_cmd = _try_read_arith_command(command, i)
+            if arith_cmd is not None:
+                expr_body, i, arith_subs = arith_cmd
+                items.append(
+                    ShellSegment(
+                        (),
+                        tuple(arith_subs),
+                        arith_exprs=(expr_body,),
+                    )
+                )
+                continue
+
         if ch in {"(", ")"}:
             flush_seg()
             items.append(ShellOp(ch))
@@ -631,6 +777,8 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
             if in_token and not tok_quoted and "".join(cur_chars).isdigit():
                 prefix_fd = "".join(cur_chars)
                 cur_chars.clear()
+                cur_parts.clear()
+                cur_tok_ariths.clear()
                 in_token = False
                 saw_quote_before_eq = False
                 assign_unquoted = False
@@ -690,6 +838,7 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
             if ASSIGN_NAME_RE.fullmatch(prefix_text):
                 assign_unquoted = True
         cur_chars.append(ch)
+        add_part(ch, "u")
         in_token = True
         i += 1
 

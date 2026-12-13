@@ -108,10 +108,13 @@ WRAPPER_VALUE_FLAGS: dict[str, set[str]] = {
         "--type",
         "--user",
     },
+    "time": {"-f", "--format", "-o", "--output"},
     "timeout": {"-k", "--kill-after", "-s", "--signal"},
 }
 DOAS_SHORT_VAL_FLAGS = frozenset({"C", "a", "u"})
+EXEC_SHORT_VAL_FLAGS = frozenset({"a"})
 STDBUF_SHORT_VAL_FLAGS = frozenset({"i", "o", "e"})
+TIME_SHORT_VAL_FLAGS = frozenset({"f", "o"})
 SUDO_SHORT_VAL_FLAGS = frozenset(
     {"C", "D", "R", "T", "U", "a", "c", "g", "h", "p", "r", "t", "u"}
 )
@@ -915,6 +918,11 @@ def _token_has_migrate_param_assign(tok: Token) -> bool:
     return bool(PARAM_MIGRATE_ASSIGN_RE.search("".join(buf)))
 
 
+def _arith_sets_migrate_var(expr: str) -> bool:
+    """Return True if an arithmetic expression assigns a migration consent env var."""
+    return bool(ARITH_MIGRATE_ASSIGN_RE.search(expr) or PARAM_MIGRATE_ASSIGN_RE.search(expr))
+
+
 def _heredoc_has_migrate_assign(body: str) -> bool:
     """Return True if an unquoted heredoc body has active `${BD_ALLOW_*:=...}` or `$((...))`."""
     i = 0
@@ -937,7 +945,7 @@ def _heredoc_has_migrate_assign(body: str) -> bool:
                     depth -= 1
                 j += 1
             expr = body[i + 3 : j - 2] if depth == 0 else body[i + 3 :]
-            if ARITH_MIGRATE_ASSIGN_RE.search(expr):
+            if _arith_sets_migrate_var(expr):
                 return True
             i = j
             continue
@@ -1216,9 +1224,12 @@ def _tokens_guard_reason(
     idx = 0
     n = len(words)
 
-    # Strip leading control keywords, env assignments, and wrappers.
+    # Strip leading control keywords, function headers, env assignments, and wrappers.
     while idx < n:
         tok = words[idx]
+        if not tok.quoted and tok.text == "function" and idx + 1 < n:
+            idx += 2
+            continue
         if not tok.quoted and tok.text in CONTROL_KEYWORDS:
             idx += 1
             continue
@@ -1263,6 +1274,9 @@ def _tokens_guard_reason(
                         continue
                     if not parsing_opts:
                         break
+                    if w.text == "-":
+                        idx += 1
+                        continue
                     if w.text in {"--unset", "--chdir"}:
                         idx += 2
                         continue
@@ -1317,7 +1331,7 @@ def _tokens_guard_reason(
                                 continue
                             if isinstance(sit, ShellSegment):
                                 for expr in sit.arith_exprs:
-                                    if ARITH_MIGRATE_ASSIGN_RE.search(expr):
+                                    if _arith_sets_migrate_var(expr):
                                         return BD_MIGRATE_BLOCK_MESSAGE
                                 for sub in sit.substitutions:
                                     if sub.strip():
@@ -1388,11 +1402,12 @@ def _tokens_guard_reason(
 
             # Generic wrappers: builtin, exec, nohup, time, nice, doas, stdbuf
             val_flags = WRAPPER_VALUE_FLAGS.get(base, set())
-            short_val = (
-                DOAS_SHORT_VAL_FLAGS
-                if base == "doas"
-                else (STDBUF_SHORT_VAL_FLAGS if base == "stdbuf" else frozenset())
-            )
+            short_val = {
+                "doas": DOAS_SHORT_VAL_FLAGS,
+                "exec": EXEC_SHORT_VAL_FLAGS,
+                "stdbuf": STDBUF_SHORT_VAL_FLAGS,
+                "time": TIME_SHORT_VAL_FLAGS,
+            }.get(base, frozenset())
             idx += 1
             while idx < n:
                 w = words[idx]
@@ -1472,6 +1487,9 @@ def _tokens_guard_reason(
                 flags = w.text[1:]
                 for fi, ch in enumerate(flags):
                     if ch == "l":
+                        break
+                    if ch == "i":
+                        replace_str = flags[fi + 1 :] or "{}"
                         break
                     if ch in XARGS_SHORT_VAL_FLAGS:
                         fval = (
@@ -1574,7 +1592,8 @@ def _tokens_guard_reason(
     if not (is_known_bd or can_be_bd_glob or is_dynamic_cmd):
         return None
 
-    # Walk past `bd` global flags to find the subcommand.
+    # Walk past `bd` global flags to find the subcommand (preserving pre-subcommand `--force`).
+    pre_force = False
     idx += 1
     while idx < n:
         tok = words[idx]
@@ -1583,6 +1602,16 @@ def _tokens_guard_reason(
         if tok.text == "--":
             idx += 1
             break
+        if tok.text == "--force":
+            pre_force = True
+            idx += 1
+            continue
+        if tok.text.startswith("--force="):
+            val = tok.text.split("=", 1)[1].strip().lower()
+            if val not in {"false", "0", "f"}:
+                pre_force = True
+            idx += 1
+            continue
         if tok.text in BD_VALUE_FLAGS:
             idx += 2
             continue
@@ -1616,7 +1645,7 @@ def _tokens_guard_reason(
 
     if subcmd == "migrate":
         saw_help = False
-        saw_force = False
+        saw_force = pre_force
         saw_unresolved = False
         after_dd = False
         first_pos: str | None = None
@@ -1697,7 +1726,7 @@ def guard_block_reason(command: str, depth: int = 0) -> str | None:
 
         if isinstance(item, ShellSegment):
             for expr in item.arith_exprs:
-                if ARITH_MIGRATE_ASSIGN_RE.search(expr):
+                if _arith_sets_migrate_var(expr):
                     return BD_MIGRATE_BLOCK_MESSAGE
             for body, is_quoted in zip(item.heredoc_bodies, item.heredoc_quoted):
                 if not is_quoted and _heredoc_has_migrate_assign(body):

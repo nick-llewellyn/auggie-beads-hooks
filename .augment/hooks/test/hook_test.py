@@ -619,6 +619,11 @@ class TestGuardHook(HookTestBase):
         "time -p bd edit abh-1",
         "bd edit -h=false",
         "bd -qC >/dev/null . edit abh-1",
+        # Round-10 edit regressions: function keyword, env -, exec -la, GNU time -f
+        "function f { bd edit abh-1; }; f",
+        "env - /path/to/bd edit abh-1",
+        "exec -la probe bd edit abh-1",
+        "/usr/bin/time -f %e bd edit abh-1",
     ]
 
     BLOCKED_MIGRATE_COMMANDS = [
@@ -744,6 +749,18 @@ class TestGuardHook(HookTestBase):
         "cat <<EOF\n$((BD_ALLOW_MIGRATE=1))\nEOF",
         "bash -s <<< 'bd migrate schema'",
         "env -S '$(bd migrate schema)'",
+        # Round-10 migration regressions: function keyword, env -, exec -la, GNU time -f,
+        # xargs -i, pre-subcommand --force, arithmetic param-assign expansion
+        "function f { bd migrate schema; }; f",
+        "env - /path/to/bd migrate schema",
+        "exec -la probe bd migrate schema",
+        "/usr/bin/time -f %e bd migrate schema",
+        "echo schema | xargs -i bash -c 'bd migrate {}'",
+        "echo schema | xargs -iX bash -c 'bd migrate X'",
+        "bd --force=true migrate",
+        "bd --force migrate",
+        "set -a; (( ${BD_ALLOW_MIGRATE:=1} )); bd status",
+        "cat <<EOF\n$(( ${BD_ALLOW_MIGRATE:=1} ))\nEOF",
     ]
 
     ALLOWED_COMMANDS = [
@@ -853,6 +870,13 @@ class TestGuardHook(HookTestBase):
         "env -S 'echo' bd migrate schema",
         "bash -c 'cat' <<< 'bd migrate schema'",
         "bash script.sh <<< 'bd migrate schema'",
+        # Round-10 allowed counter-cases
+        "function f { bd status; }; f",
+        "env - bd status",
+        "exec -la probe bd status",
+        "/usr/bin/time -f %e bd status",
+        "bd --force=false migrate",
+        "echo ok | xargs -i echo {}",
     ]
 
     def test_auggie_blocks_interactive_bd_edit(self) -> None:

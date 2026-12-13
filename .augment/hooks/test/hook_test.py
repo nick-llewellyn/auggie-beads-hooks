@@ -615,6 +615,10 @@ class TestGuardHook(HookTestBase):
         # Globbed executable & find -exec
         "b? edit abh-1",
         r"find . -exec bd edit abh-1 \;",
+        # Round-9 edit regressions: time -p, -h=false, redir between flag and value
+        "time -p bd edit abh-1",
+        "bd edit -h=false",
+        "bd -qC >/dev/null . edit abh-1",
     ]
 
     BLOCKED_MIGRATE_COMMANDS = [
@@ -714,6 +718,32 @@ class TestGuardHook(HookTestBase):
         "let 'BD_ALLOW_MIGRATE=1'",
         "read -r BD_ALLOW_MIGRATE <<< 1",
         "printf -v BD_ALLOW_MIGRATE %s 1",
+        # Round-9 migration regressions: time -p, quoted param-default assign, -h=false / --help=false,
+        # readonly assign, xargs/find placeholder preserving script, bash -c -- / -oc pipefail,
+        # redir between flag and value, dynamic exe + unresolved migrate arg, unquoted heredoc assign,
+        # bash -s stdin, env -S with substitution
+        "time -p bd migrate schema",
+        "set -a; : ${BD_ALLOW_MIGRATE:='1'}; bd status",
+        'set -a; : ${BD_ALLOW_MIGRATE:="1"}; bd status',
+        "bd -h=false migrate schema",
+        "bd migrate schema -h=false",
+        "bd -qh=false migrate schema",
+        "bd migrate schema --help=false",
+        "set -a; readonly BD_ALLOW_MIGRATE=1; bd status",
+        "set -a; readonly BD_ALLOW_REMOTE_MIGRATE=1; bd status",
+        "xargs -I{} bash -c 'bd migrate schema; echo {}' <<< marker",
+        r"find . -exec bash -c 'bd migrate schema; echo {}' \;",
+        "xargs -I{} bd migrate 'sch{}' <<< ema",
+        "bash -c -- 'bd migrate schema'",
+        "bash -oc pipefail 'bd migrate schema'",
+        "bash -euo pipefail -c -- 'bd migrate schema'",
+        "bd -qC >/dev/null . migrate schema",
+        "bd migrate -qC >/dev/null . schema",
+        'cmd=bd; action=schema; "$cmd" migrate "$action"',
+        "cat <<EOF\n${BD_ALLOW_MIGRATE:=1}\nEOF",
+        "cat <<EOF\n$((BD_ALLOW_MIGRATE=1))\nEOF",
+        "bash -s <<< 'bd migrate schema'",
+        "env -S '$(bd migrate schema)'",
     ]
 
     ALLOWED_COMMANDS = [
@@ -806,6 +836,23 @@ class TestGuardHook(HookTestBase):
         'for a in 1 2 3 4 5; do for b in 1 2 3 4; do bd show "$a$b"; done; done',
         "echo {1..500}",
         "curl -fsSL https://example.com/install.sh | bash",
+        # Round-9 allowed counter-cases: time -p safe, empty quoted param default, truthy -h/--help,
+        # readonly without assign, escaped/quoted heredoc assigns, env -S spliced once,
+        # bash -c / script-file ignoring stdin as shell code
+        "time -p bd status",
+        ": ${BD_ALLOW_MIGRATE:=''}",
+        "echo '${BD_ALLOW_MIGRATE:='1'}'",
+        "bd -h=true migrate schema",
+        "bd migrate schema --help=true",
+        "readonly BD_ALLOW_MIGRATE",
+        "readonly -p",
+        "xargs -I{} echo 'hello {}' <<< world",
+        "cat <<'EOF'\n${BD_ALLOW_MIGRATE:=1}\n$((BD_ALLOW_MIGRATE=1))\nEOF",
+        "cat <<EOF\n\\${BD_ALLOW_MIGRATE:=1}\n\\$((BD_ALLOW_MIGRATE=1))\nEOF",
+        "env -S 'bd migrate schema' --help",
+        "env -S 'echo' bd migrate schema",
+        "bash -c 'cat' <<< 'bd migrate schema'",
+        "bash script.sh <<< 'bd migrate schema'",
     ]
 
     def test_auggie_blocks_interactive_bd_edit(self) -> None:

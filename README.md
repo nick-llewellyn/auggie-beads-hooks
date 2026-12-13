@@ -10,8 +10,8 @@ Cross-agent lifecycle hooks that keep a [Beads](https://github.com/gastownhall/b
 - **PreToolUse (`beads-guard.sh`):** blocks interactive `bd edit` commands that
   open `$EDITOR` and hang headless agents (redirecting to non-interactive
   `bd update`), as well as unconsented one-way schema migrations
-  (`bd migrate schema`, `bd migrate ... --force`, and `BD_ALLOW_MIGRATE` /
-  `BD_ALLOW_REMOTE_MIGRATE` overrides on `bd` invocations).
+  (`bd migrate schema`, `bd migrate ... --force`, and non-clearing
+  `BD_ALLOW_MIGRATE` / `BD_ALLOW_REMOTE_MIGRATE` assignments or exports).
 - **Stop / SessionEnd (`beads-sync.sh`):** performs state-based `bd dolt commit`
   (and `bd dolt push --remote origin --no-adopt` when a Dolt remote is configured
   and pushing is enabled) under a kernel `fcntl.flock` lock with file-descriptor
@@ -82,10 +82,20 @@ Inspects shell tool calls (`bash`, `launch-process`, `run_command`) for:
 
 - interactive `bd edit` invocations (allowing `bd edit --help` / `-h`, quoted
   mentions such as `echo "bd edit"`, comments, and `bd update --notes "...bd edit..."`),
-- unconsented schema migrations via `bd migrate schema` or `bd migrate ... --force`
-  (allowing `--help` / `-h`, `bd migrate --inspect`, `bd migrate --dry-run`, etc.), and
-- `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE` overrides (inline assignments,
-  `export`, `declare -x`, or `env ...`) in commands that invoke `bd`.
+- unconsented schema migrations via `bd migrate schema`, `bd migrate ... --force`,
+  or unresolved/dynamic `bd` subcommands and `bd migrate` arguments
+  (allowing `--help` / `-h`, `bd migrate --inspect`, `bd migrate --dry-run`,
+  `bd migrate hooks`, etc.), and
+- non-clearing assignments or exports of `BD_ALLOW_MIGRATE` or
+  `BD_ALLOW_REMOTE_MIGRATE` (inline assignments, `export`, `declare`/`local`,
+  `env`, `sudo`, `read`, `printf -v`, `let`, arithmetic assignments, and
+  `${VAR:=...}`), while allowing explicit clears (`BD_ALLOW_MIGRATE=`, `unset`,
+  `env -u`, `export -n`, `declare +x`) and quoted/comment mentions.
+
+`beads-guard.sh` is an agent guardrail against accidental or unconsented
+invocations rather than a hostile-code sandbox: it fails closed on excessive
+nesting depth and unresolved `bd` arguments without attempting to emulate a
+full Bash runtime.
 
 - **Auggie:** prints a redirection message to `stderr` and exits `2` to block.
 - **Antigravity (`--agent antigravity`):** prints

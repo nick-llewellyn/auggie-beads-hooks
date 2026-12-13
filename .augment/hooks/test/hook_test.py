@@ -608,6 +608,12 @@ class TestGuardHook(HookTestBase):
         'echo "$(cat <<<hello\n)"; bd edit abh-1',
         # Command after a heredoc closes
         "cat <<'EOF'\nhello\nEOF\nbd edit abh-1",
+        # Round-8 blocked edit cases: grouped short flags, braces, globs, xargs
+        "bd -qC /tmp/repo edit abh-1",
+        "bd -qC/tmp/repo edit abh-1",
+        "bd {edit,abh-1}",
+        "b? edit abh-1",
+        r"printf '%s\n' edit abh-1 | xargs -n 2 bd",
     ]
 
     ALLOWED_COMMANDS = [
@@ -751,7 +757,7 @@ class TestGuardHook(HookTestBase):
         'f() { bd "$1"; }; f "migrate schema"',
         "cat 3<<'EOF' | bash\nbd migrate schema\nEOF",
         "cat <<'EOF' > /tmp/out | bash\nbd migrate schema\nEOF",
-        "cat /etc/hosts <<'EOF' | bash\nbd migrate schema\nEOF",
+        "cat /dev/null <<'EOF' | bash\nbd migrate schema\nEOF",
         "printf '%s' 'echo ' 'bd migrate schema' | bash",
         'set -- migrate schema; set -- status; bd "$@"',
         'set -- migrate schema; set --; bd "$@"',
@@ -831,6 +837,39 @@ class TestGuardHook(HookTestBase):
         'for x in "$@"; do bd migrate schema; done',
         'f() { for x in "$@"; do bd migrate schema; done; }; f',
         'empty=""; for x in $empty; do bd migrate schema; done',
+        # Round-8 allowed counter-cases (quoted globs/braces, safe IFS, builtin/command bypass
+        # of shadowed printf, safe param-assign scopes, safe xargs batching/unrelated cmds,
+        # non-fallible redirs, overridden stdin, grouped short flags with -h before -C,
+        # safe compound redirs, safe arithmetic for)
+        "bd migrate 'sch?ma'",
+        "./run*.sh edit foo",
+        "bd '{migrate,schema}'",
+        "echo {1..500}",
+        'for a in {hooks,sync}; do bd migrate "$a"; done',
+        "IFS=; action='migrate schema'; bd $action",
+        "IFS=:; action='migrate:hooks'; bd $action",
+        'printf() { builtin printf schema; }; bd migrate "$(builtin printf hooks)"',
+        'printf() { builtin printf schema; }; bd migrate "$(command printf hooks)"',
+        "export BD_ALLOW_MIGRATE; echo '${BD_ALLOW_MIGRATE:=1}'; bd status",
+        "export BD_ALLOW_MIGRATE; (: ${BD_ALLOW_MIGRATE:=1}); bd status",
+        'action=""; : ${action=schema}; bd migrate "$action"',
+        'action=hooks; : ${action:=schema}; bd migrate "$action"',
+        r"printf '%s\n' hooks sync | xargs -n 1 bd migrate",
+        (
+            r"printf '%s\n' hooks hooks hooks hooks hooks hooks hooks hooks "
+            r"hooks hooks hooks hooks hooks hooks hooks hooks schema | xargs -I{} echo {}"
+        ),
+        "ls | xargs bd show",
+        "f() { return 2>/dev/null; bd migrate schema; }; f",
+        "bash -c 'bash < /dev/null' <<< 'bd migrate schema'",
+        "bd migrate -qC /tmp/repo hooks",
+        "bd migrate -qhC /tmp/repo schema",
+        "bd -qhC /tmp/repo migrate schema",
+        "{ bash; } <<< 'echo ok'",
+        "{ bash < /dev/null; } <<< 'bd migrate schema'",
+        "export BD_ALLOW_MIGRATE=1; { unset BD_ALLOW_MIGRATE; } </dev/null; bd status",
+        'for ((i=0; i<3; i++)); do echo "$i"; done',
+        "for ((i=0; i<3; i++)); do bd status; done",
     ]
 
     BLOCKED_MIGRATE_COMMANDS = [
@@ -1220,6 +1259,65 @@ class TestGuardHook(HookTestBase):
         "export BD_ALLOW_MIGRATE; let 'BD_ALLOW_MIGRATE=1'; bd status",
         'f() { for x in "$@"; do bd migrate schema; done; }; f a',
         'for x in ""; do bd migrate schema; done',
+        # Round-8 blocked cases: unquoted globs, brace expansion, IFS splitting,
+        # function-shadowed stdout, quoted echo options, parameter-expansion assignments,
+        # invalid readonly options, xargs quote/backslash/batching, fallible control-flow redirs,
+        # bash -c / eval stdin propagation, grouped bd short flags, compound trailing redirs
+        # (stdin + fallible entry join), arithmetic for headers, triple-paren & reserved-word arith
+        "bd migrate sch?ma",
+        "bd migrate [s]chema",
+        "bd mig* schema",
+        "b? migrate schema",
+        "b? mig* schema",
+        "BD_ALLOW_MIGRATE=1 b? status",
+        "bd {migrate,schema}",
+        "export BD_ALLOW_{MIGRATE,X}=1; bd status",
+        "env BD_ALLOW_{MIGRATE,X}=1 bd status",
+        "bd migrate schem{a,b}",
+        'for a in {hooks,schema}; do bd migrate "$a"; done',
+        "IFS=:; action='migrate:schema'; bd $action",
+        "IFS=:; unset IFS; action='migrate schema'; bd $action",
+        "IFS=:; set -- migrate schema; bd $*",
+        'printf() { builtin printf schema; }; bd migrate "$(printf hooks)"',
+        r"echo '-e' 'bd\tmigrate\tschema' | bash",
+        'echo "-ne" \'bd\\tmigrate\\tschema\' | bash',
+        "export BD_ALLOW_MIGRATE; : ${BD_ALLOW_MIGRATE:=1}; bd status",
+        'export BD_ALLOW_MIGRATE; echo "${BD_ALLOW_MIGRATE=1}"; bd status',
+        ': ${action:=schema}; bd migrate "$action"',
+        "export BD_ALLOW_MIGRATE; for x in ${BD_ALLOW_MIGRATE:=1}; do bd status; done",
+        "set +e; readonly -Z BD_ALLOW_MIGRATE; export BD_ALLOW_MIGRATE=1; bd status",
+        """printf "'schema'\\n" | xargs bd migrate""",
+        r"printf 'sch\\ema\n' | xargs bd migrate",
+        r"printf '%s\n' hooks schema | xargs -n 1 bd migrate",
+        r"printf '%s\n' hooks schema | xargs --max-args=1 bd migrate",
+        r"printf '%s\n' hooks schema | xargs -L 1 bd migrate",
+        r"printf '%s\n' hooks schema | xargs --max-lines bd migrate",
+        r"printf '%s\n' hooks schema | xargs -l1 bd migrate",
+        r"printf '%s\n' hooks schema | xargs -s 10 bd migrate",
+        r"printf '%s\n' migrate schema | xargs bd",
+        "f() { return </dev/null/not-a-file; bd migrate schema; }; f",
+        "for x in 1; do break </dev/null/not-a-file; bd migrate schema; done",
+        "for x in 1; do continue </dev/null/not-a-file; bd migrate schema; done",
+        "bash -c 'bash' <<< 'bd migrate schema'",
+        "eval 'bash' <<< 'bd migrate schema'",
+        "echo 'bd migrate schema' | bash -c 'bash'",
+        "bd migrate -qC /tmp/repo schema",
+        "bd -qC /tmp/repo migrate schema",
+        "bd -qC/tmp/repo migrate schema",
+        "bd migrate -qCh schema",
+        "{ bash; } <<< 'bd migrate schema'",
+        "(bash) <<< 'bd migrate schema'",
+        "if true; then bash; fi <<< 'bd migrate schema'",
+        "export BD_ALLOW_MIGRATE=1; { unset BD_ALLOW_MIGRATE; } </dev/null/not-a-file; bd status",
+        "export BD_ALLOW_MIGRATE=1; if true; then unset BD_ALLOW_MIGRATE; fi </dev/null/not-a-file; bd status",
+        "export BD_ALLOW_MIGRATE; for ((BD_ALLOW_MIGRATE=1; BD_ALLOW_MIGRATE; BD_ALLOW_MIGRATE=0)); do bd status; done",
+        "export BD_ALLOW_MIGRATE; for ((i=0; i<2; BD_ALLOW_MIGRATE=1)); do bd status; done",
+        "export BD_ALLOW_MIGRATE; (((BD_ALLOW_MIGRATE=1))); bd status",
+        "(((bd migrate schema)))",
+        "export BD_ALLOW_MIGRATE; if ((BD_ALLOW_MIGRATE=1)); then bd status; fi",
+        "export BD_ALLOW_MIGRATE; while ((BD_ALLOW_MIGRATE=1)); do bd status; break; done",
+        "export BD_ALLOW_MIGRATE; ! ((BD_ALLOW_MIGRATE=1)); bd status",
+        "export BD_ALLOW_MIGRATE; { ((BD_ALLOW_MIGRATE=1)); }; bd status",
     ]
 
     def test_auggie_blocks_interactive_bd_edit(self) -> None:
@@ -1325,6 +1423,17 @@ class TestGuardHook(HookTestBase):
             + ' bd migrate "$v17"; done'
         )
         unmodeled_printf_pipe = "printf '%c%c migrate schema' b d | bash"
+        unmodeled_tr_pipe = r"printf '%s\n' 'bd migrate schema' | tr -d '\r' | bash"
+        unmodeled_tee_pipe = r"printf '%s\n' 'bd migrate schema' | tee /dev/null | bash"
+        unmodeled_cat_file_pipe = "cat /etc/hosts <<'EOF' | bash\nbd migrate schema\nEOF"
+        shadowed_echo_pipe = "echo() { builtin echo 'bd migrate schema'; }; echo safe | bash"
+        unmodeled_group_pipe = "{ echo 'bd migrate schema'; } | bash"
+        unknown_ifs_split = "IFS=$unknown; action='migrate:schema'; bd $action"
+        brace_limit_bd = "bd migrate {1..500}"
+        xargs_replace_over_limit = (
+            r"printf '%s\n' hooks hooks hooks hooks hooks hooks hooks hooks "
+            r"hooks hooks hooks hooks hooks hooks hooks hooks schema | xargs -I{} bd migrate {}"
+        )
         for label, cmd in (
             ("deep_parens", deep_parens),
             ("deep_subst", deep_subst),
@@ -1333,6 +1442,14 @@ class TestGuardHook(HookTestBase):
             ("non_converging_for", non_converging_for),
             ("non_converging_while", non_converging_while),
             ("unmodeled_printf_pipe", unmodeled_printf_pipe),
+            ("unmodeled_tr_pipe", unmodeled_tr_pipe),
+            ("unmodeled_tee_pipe", unmodeled_tee_pipe),
+            ("unmodeled_cat_file_pipe", unmodeled_cat_file_pipe),
+            ("shadowed_echo_pipe", shadowed_echo_pipe),
+            ("unmodeled_group_pipe", unmodeled_group_pipe),
+            ("unknown_ifs_split", unknown_ifs_split),
+            ("brace_limit_bd", brace_limit_bd),
+            ("xargs_replace_over_limit", xargs_replace_over_limit),
         ):
             with self.subTest(case=label):
                 res = self.run_hook(

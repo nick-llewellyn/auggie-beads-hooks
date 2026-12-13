@@ -181,18 +181,28 @@ def _read_arith_expansion(text: str, pos: int) -> tuple[str, int, list[str]]:
     return text[pos:i], i, nested
 
 
-def _try_read_arith_command(text: str, pos: int) -> tuple[str, int, list[str]] | None:
-    """Try to read a standalone Bash `(( ... ))` arithmetic command starting at `pos`.
+_ARITH_PREFIX_KEYWORDS = frozenset(
+    {"if", "then", "elif", "else", "while", "until", "do", "{", "!", "coproc", "time"}
+)
+_NON_ARITH_WORDS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*[ \t]+[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _try_read_arith_command(
+    text: str, pos: int, *, allow_semicolon: bool = False
+) -> tuple[str, int, list[str]] | None:
+    """Try to read a Bash `(( ... ))` arithmetic command (or `for ((...;...;...))`) at `pos`.
 
     Returns `(expr, end_pos, nested_substitutions)` or `None` if the construct is
-    nested subshells (e.g. `((cmd1); (cmd2))` or `(((...)))`).
+    nested subshells (e.g. `((cmd1); (cmd2))` or deeply nested `(((...)))`).
     """
     n = len(text)
-    if not text.startswith("((", pos) or text.startswith("(((", pos):
+    if not text.startswith("((", pos):
         return None
     i = pos + 2
     depth = 2
+    max_depth = 2
     nested: list[str] = []
+    bare_chars: list[str] = []
     quote: str | None = None
     while i < n and depth > 1:
         ch = text[i]
@@ -230,7 +240,7 @@ def _try_read_arith_command(text: str, pos: int) -> tuple[str, int, list[str]] |
             quote = ch
             i += 1
             continue
-        if ch == ";":
+        if ch == ";" and not allow_semicolon:
             return None
         if ch == "$" and i + 1 < n and text[i + 1] == "(":
             if text.startswith("$((", i):
@@ -246,14 +256,24 @@ def _try_read_arith_command(text: str, pos: int) -> tuple[str, int, list[str]] |
             continue
         if ch == "(":
             depth += 1
+            if depth > max_depth:
+                max_depth = depth
+                if max_depth > 16:
+                    return None
+            bare_chars.append(ch)
             i += 1
             continue
         if ch == ")":
             depth -= 1
+            if depth >= 2:
+                bare_chars.append(ch)
             i += 1
             continue
+        bare_chars.append(ch)
         i += 1
     if depth == 1 and i < n and text[i] == ")":
+        if not allow_semicolon and _NON_ARITH_WORDS_RE.search("".join(bare_chars)):
+            return None
         expr = text[pos + 2 : i - 1]
         return expr, i + 1, nested
     return None
@@ -742,18 +762,30 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                 i += 1
             continue
 
-        if ch == "(" and not in_token and not cur_seg:
-            arith_cmd = _try_read_arith_command(command, i)
-            if arith_cmd is not None:
-                expr_body, i, arith_subs = arith_cmd
-                items.append(
-                    ShellSegment(
-                        (),
-                        tuple(arith_subs),
-                        arith_exprs=(expr_body,),
-                    )
+        if ch == "(" and not in_token and command.startswith("((", i):
+            is_for_arith = (
+                len(cur_seg) == 1
+                and not cur_seg[0].quoted
+                and cur_seg[0].text == "for"
+            )
+            is_prefix_arith = not cur_seg or all(
+                not t.quoted and t.text in _ARITH_PREFIX_KEYWORDS for t in cur_seg
+            )
+            if is_for_arith or is_prefix_arith:
+                arith_cmd = _try_read_arith_command(
+                    command, i, allow_semicolon=is_for_arith
                 )
-                continue
+                if arith_cmd is not None:
+                    flush_seg()
+                    expr_body, i, arith_subs = arith_cmd
+                    items.append(
+                        ShellSegment(
+                            (),
+                            tuple(arith_subs),
+                            arith_exprs=(expr_body,),
+                        )
+                    )
+                    continue
 
         if ch in {"(", ")"}:
             flush_seg()

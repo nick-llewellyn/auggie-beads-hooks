@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import fnmatch
 import json
 import os
 import re
@@ -97,7 +98,6 @@ XARGS_LONG_VAL_FLAGS = frozenset(
         "--eof",
         "--max-args",
         "--max-chars",
-        "--max-lines",
         "--max-procs",
         "--replace",
     }
@@ -1081,8 +1081,238 @@ def _token_has_expandable_dollar(tok: Token) -> bool:
     return False
 
 
+def _token_has_unquoted_glob(tok: Token) -> bool:
+    for frag, kind in _token_parts(tok):
+        if kind == "u":
+            if "*" in frag or "?" in frag or ("[" in frag and "]" in frag):
+                return True
+    return False
+
+
+def _token_has_unquoted_brace(tok: Token) -> bool:
+    if tok.is_redir or tok.assign_prefix_unquoted:
+        return False
+    has_open = False
+    has_close = False
+    for frag, kind in _token_parts(tok):
+        if kind == "u":
+            if "{" in frag:
+                has_open = True
+            if "}" in frag:
+                has_close = True
+    return has_open and has_close
+
+
 def _token_is_unresolved(tok: Token) -> bool:
     return bool(tok.substitutions) or _token_has_expandable_dollar(tok)
+
+
+def _token_is_dynamic_or_glob(tok: Token) -> bool:
+    return _token_is_unresolved(tok) or _token_has_unquoted_glob(tok)
+
+
+_BRACE_SEQ_RE = re.compile(r"^(-?\d+|[A-Za-z])\.\.(-?\d+|[A-Za-z])(?:\.\.(-?\d+))?$")
+
+
+def _expand_brace_sequence(body: str) -> list[str] | None:
+    m = _BRACE_SEQ_RE.fullmatch(body)
+    if not m:
+        return None
+    s_raw, e_raw, step_raw = m.group(1), m.group(2), m.group(3)
+    if s_raw.lstrip("-").isdigit() and e_raw.lstrip("-").isdigit():
+        start_i, end_i = int(s_raw), int(e_raw)
+        step = abs(int(step_raw)) if step_raw else 1
+        if step == 0:
+            step = 1
+        direction = 1 if start_i <= end_i else -1
+        count = abs(end_i - start_i) // step + 1
+        if count > MAX_GUARD_ARGS_COUNT:
+            raise _GuardLimitExceeded()
+        return [str(v) for v in range(start_i, end_i + direction, direction * step)]
+    if len(s_raw) == 1 and len(e_raw) == 1 and s_raw.isalpha() and e_raw.isalpha():
+        start_c, end_c = ord(s_raw), ord(e_raw)
+        step = abs(int(step_raw)) if step_raw else 1
+        if step == 0:
+            step = 1
+        direction = 1 if start_c <= end_c else -1
+        count = abs(end_c - start_c) // step + 1
+        if count > MAX_GUARD_ARGS_COUNT:
+            raise _GuardLimitExceeded()
+        return [chr(v) for v in range(start_c, end_c + direction, direction * step)]
+    return None
+
+
+def _expand_braces_parts(
+    parts: tuple[tuple[str, str], ...], budget: _GuardBudget
+) -> list[tuple[tuple[str, str], ...]]:
+    """Expand unquoted Bash brace expressions `{a,b}` / `{1..5}` preserving fragment kinds."""
+    # Flatten to char-level (ch, kind) ONLY when unquoted `{` and `}` both exist.
+    chars: list[tuple[str, str]] = []
+    for frag, kind in parts:
+        if frag == "":
+            chars.append(("", kind))
+        else:
+            for ch in frag:
+                chars.append((ch, kind))
+
+    def _pack(seq: list[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+        out: list[tuple[str, str]] = []
+        for ch, k in seq:
+            if out and out[-1][1] == k:
+                out[-1] = (out[-1][0] + ch, k)
+            else:
+                out.append((ch, k))
+        return tuple(out)
+
+    def _find_first_brace(seq: list[tuple[str, str]]) -> tuple[int, int, list[list[tuple[str, str]]]] | None:
+        n = len(seq)
+        for i in range(n):
+            ch, k = seq[i]
+            if k != "u" or ch != "{":
+                continue
+            # Do not treat `${...}` as brace expansion!
+            if i > 0 and seq[i - 1][0] == "$" and seq[i - 1][1] == "u":
+                continue
+            depth = 1
+            alts: list[list[tuple[str, str]]] = [[]]
+            found_close = -1
+            for j in range(i + 1, n):
+                c2, k2 = seq[j]
+                if k2 == "u" and c2 == "{" and not (j > 0 and seq[j - 1][0] == "$" and seq[j - 1][1] == "u"):
+                    depth += 1
+                    alts[-1].append((c2, k2))
+                elif k2 == "u" and c2 == "}":
+                    depth -= 1
+                    if depth == 0:
+                        found_close = j
+                        break
+                    alts[-1].append((c2, k2))
+                elif k2 == "u" and c2 == "," and depth == 1:
+                    alts.append([])
+                else:
+                    alts[-1].append((c2, k2))
+            if found_close == -1:
+                continue
+            if len(alts) >= 2:
+                return i, found_close, alts
+            # Single alt: check Bash sequence `{start..end[..step]}` when all unquoted.
+            if all(ck == "u" for _, ck in alts[0]):
+                body_str = "".join(cc for cc, _ in alts[0])
+                seq_vals = _expand_brace_sequence(body_str)
+                if seq_vals is not None:
+                    return i, found_close, [[(c, "u") for c in sv] for sv in seq_vals]
+        return None
+
+    def _rec(seq: list[tuple[str, str]]) -> list[list[tuple[str, str]]]:
+        budget.step()
+        found = _find_first_brace(seq)
+        if found is None:
+            return [seq]
+        open_i, close_i, alts = found
+        prefix = seq[:open_i]
+        suffix = seq[close_i + 1 :]
+        expanded_suffixes = _rec(suffix)
+        out_seqs: list[list[tuple[str, str]]] = []
+        for alt in alts:
+            for exp_alt in _rec(alt):
+                for exp_suf in expanded_suffixes:
+                    combined = prefix + exp_alt + exp_suf
+                    if len(combined) > MAX_GUARD_ARGS_CHARS:
+                        raise _GuardLimitExceeded()
+                    out_seqs.append(combined)
+                    if len(out_seqs) > MAX_GUARD_ARGS_COUNT:
+                        raise _GuardLimitExceeded()
+        return out_seqs
+
+    return [_pack(s) for s in _rec(chars)]
+
+
+def _expand_braces_in_tokens(tokens: list[Token], budget: _GuardBudget) -> list[Token]:
+    """Perform Bash unquoted brace expansion on eligible tokens before parameter expansion."""
+    if not any(_token_has_unquoted_brace(t) for t in tokens):
+        return tokens
+    out: list[Token] = []
+    prev_is_redir = False
+    for tok in tokens:
+        if tok.is_redir:
+            out.append(tok)
+            prev_is_redir = True
+            continue
+        is_redir_target = prev_is_redir
+        prev_is_redir = False
+        if is_redir_target or not _token_has_unquoted_brace(tok):
+            out.append(tok)
+            continue
+        expanded_parts_list = _expand_braces_parts(_token_parts(tok), budget)
+        if len(expanded_parts_list) == 1 and expanded_parts_list[0] == _token_parts(tok):
+            out.append(tok)
+            continue
+        for pi, wparts in enumerate(expanded_parts_list):
+            wtext = "".join(ft for ft, _ in wparts)
+            wquoted = any(fk in {"d", "s"} for _, fk in wparts)
+            sq_dollar = all(
+                not (fk in {"u", "d"} and "$" in ft) for ft, fk in wparts
+            ) and ("$" in wtext)
+            out.append(
+                Token(
+                    wtext,
+                    quoted=wquoted,
+                    is_redir=False,
+                    assign_prefix_unquoted=False,
+                    single_quoted_dollar=sq_dollar,
+                    substitutions=(tok.substitutions if pi == 0 else ()),
+                    parts=wparts,
+                    arith_exprs=(tok.arith_exprs if pi == 0 else ()),
+                )
+            )
+            if len(out) > MAX_GUARD_ARGS_COUNT:
+                raise _GuardLimitExceeded()
+    return out
+
+
+def _split_by_ifs(val: str, ifs: str | None) -> tuple[list[str], bool, bool]:
+    """Split `val` according to POSIX/Bash `IFS` rules.
+
+    `ifs=None` means default/unset IFS (`" \\t\\n"`).
+    `ifs=""` disables word splitting.
+    Returns `(words, had_leading_delim, had_trailing_delim)`.
+    """
+    if not val:
+        return [], False, False
+    if ifs is None:
+        return val.split(), val[0] in " \t\n", val[-1] in " \t\n"
+    if ifs == "":
+        return [val], False, False
+    ifs_ws = {c for c in ifs if c in " \t\n"}
+    ifs_nonws = {c for c in ifs if c not in " \t\n"}
+    ifs_all = ifs_ws | ifs_nonws
+    had_lead = val[0] in ifs_all
+    had_trail = val[-1] in ifs_all
+
+    n = len(val)
+    i = 0
+    # Strip leading IFS whitespace.
+    while i < n and val[i] in ifs_ws:
+        i += 1
+    words: list[str] = []
+    while i < n:
+        if val[i] in ifs_nonws:
+            # An unquoted IFS non-whitespace delimiter starts a new (possibly empty) field.
+            i += 1
+            while i < n and val[i] in ifs_ws:
+                i += 1
+            continue
+        start = i
+        while i < n and val[i] not in ifs_all:
+            i += 1
+        words.append(val[start:i])
+        while i < n and val[i] in ifs_ws:
+            i += 1
+        if i < n and val[i] in ifs_nonws:
+            i += 1
+            while i < n and val[i] in ifs_ws:
+                i += 1
+    return words, had_lead, had_trail
 
 
 def _resolve_static_subst(
@@ -1238,10 +1468,23 @@ def _expand_tokens_concrete(
             raise _GuardLimitExceeded()
         expanded.append(t)
 
+    has_ifs_key = "IFS" in var_env
+    ifs_val = var_env.get("IFS") if has_ifs_key else None
+    ifs_unknown = has_ifs_key and ifs_val is None
+    ifs_join_sep = (
+        " "
+        if not has_ifs_key
+        else ("" if not ifs_val else ifs_val[0])
+    )
+
     def _expand_param_match(match: re.Match[str]) -> tuple[str, bool]:
         key = match.group(1) or match.group(2)
-        if key in {"@", "*"}:
+        if key == "@":
             return " ".join(pos_args), True
+        if key == "*":
+            if ifs_unknown:
+                raise _GuardLimitExceeded()
+            return ifs_join_sep.join(pos_args), True
         if key.isdigit():
             num = int(key)
             if num == 0:
@@ -1296,9 +1539,11 @@ def _expand_tokens_concrete(
             nonlocal cur_has_content
             if not val:
                 return
-            if val[0].isspace() and (cur_parts_buf or cur_has_quoted or cur_has_content):
+            if ifs_unknown:
+                raise _GuardLimitExceeded()
+            pieces, had_lead, had_trail = _split_by_ifs(val, ifs_val if has_ifs_key else None)
+            if had_lead and (cur_parts_buf or cur_has_quoted or cur_has_content):
                 _flush_word()
-            pieces = val.split()
             if pieces:
                 _append_frag(pieces[0], "u")
                 cur_has_content = True
@@ -1306,7 +1551,7 @@ def _expand_tokens_concrete(
                     _flush_word()
                     _append_frag(p, "u")
                     cur_has_content = True
-            if val[-1].isspace() and (cur_parts_buf or cur_has_quoted or cur_has_content):
+            if had_trail and (cur_parts_buf or cur_has_quoted or cur_has_content):
                 _flush_word()
 
         for frag, kind in parts:
@@ -1471,10 +1716,12 @@ def _expand_token_variants(
     budget: _GuardBudget,
     depth: int = 0,
 ) -> list[list[Token]]:
-    """Expand positional parameters, tracked scalar vars, and static substs across branch variants."""
+    """Expand unquoted braces, positional params, tracked scalar vars, and static substs."""
     if not tokens:
         return [[]]
+    tokens = _expand_braces_in_tokens(tokens, budget)
     needs_pos = False
+    needs_ifs = False
     ref_vars: list[str] = []
     seen_vars: set[str] = set()
     has_expandable = False
@@ -1486,6 +1733,8 @@ def _expand_token_variants(
                 continue
             if "$" in frag or "`" in frag:
                 has_expandable = True
+                if kind == "u" or "$*" in frag or "${*}" in frag:
+                    needs_ifs = True
                 if not needs_pos and POS_PARAM_RE.search(frag):
                     needs_pos = True
                 for m in VAR_REF_RE.finditer(frag):
@@ -1493,6 +1742,9 @@ def _expand_token_variants(
                     if vname in state.var_values and vname not in seen_vars:
                         seen_vars.add(vname)
                         ref_vars.append(vname)
+    if needs_ifs and "IFS" in state.var_values and "IFS" not in seen_vars:
+        seen_vars.add("IFS")
+        ref_vars.append("IFS")
     if not has_expandable:
         return [list(tokens)]
 
@@ -1929,7 +2181,9 @@ def _extract_static_stdout(
         if idx >= len(toks):
             continue
         # Skip leading `command` / `builtin` wrappers if present.
+        bypassed_func = False
         while idx < len(toks) and toks[idx].text in {"command", "builtin"}:
+            bypassed_func = True
             idx += 1
             while idx < len(toks) and (toks[idx].is_redir or toks[idx].text == "--"):
                 if toks[idx].is_redir:
@@ -1939,7 +2193,17 @@ def _extract_static_stdout(
                     break
         if idx >= len(toks):
             continue
-        cmd = os.path.basename(toks[idx].text)
+        raw_cmd = toks[idx].text
+        if "/" in raw_cmd:
+            bypassed_func = True
+        if not bypassed_func and raw_cmd in state.functions:
+            out_candidates = [_UNMODELED_STDOUT]
+            for out_str in out_candidates:
+                if out_str not in seen:
+                    seen.add(out_str)
+                    results.append(out_str)
+            continue
+        cmd = os.path.basename(raw_cmd)
         args: list[Token] = []
         ak = idx + 1
         while ak < len(toks):
@@ -1949,15 +2213,14 @@ def _extract_static_stdout(
             args.append(toks[ak])
             ak += 1
 
-        out_candidates: list[str] = []
+        out_candidates = []
         if cmd == "echo":
             j = 0
             interpret_escapes = False
             while j < len(args):
                 atxt = args[j].text
                 if (
-                    not args[j].quoted
-                    and atxt.startswith("-")
+                    atxt.startswith("-")
                     and len(atxt) > 1
                     and set(atxt[1:]) <= {"e", "E", "n"}
                 ):
@@ -1988,6 +2251,7 @@ def _extract_static_stdout(
                 out_candidates.append(formatted if formatted is not None else _UNMODELED_STDOUT)
         elif cmd == "cat":
             j = 0
+            unmodeled_cat_flag = False
             while j < len(args):
                 if args[j].text == "--":
                     j += 1
@@ -1995,9 +2259,15 @@ def _extract_static_stdout(
                 if args[j].text == "-u":
                     j += 1
                     continue
+                if args[j].text.startswith("-") and len(args[j].text) > 1:
+                    unmodeled_cat_flag = True
+                    j += 1
+                    continue
                 break
             operands = [t.text for t in args[j:]]
-            if not operands or all(op == "-" for op in operands):
+            if unmodeled_cat_flag:
+                out_candidates.append(_UNMODELED_STDOUT)
+            elif not operands or all(op == "-" for op in operands):
                 eff_stdins, _ = _resolve_effective_stdin(
                     toks,
                     item.heredoc_bodies,
@@ -2009,6 +2279,14 @@ def _extract_static_stdout(
                     depth=depth,
                 )
                 out_candidates.extend(eff_stdins)
+            elif all(op == "/dev/null" for op in operands):
+                out_candidates.append("")
+            else:
+                out_candidates.append(_UNMODELED_STDOUT)
+        else:
+            # Unsupported stdout producer (e.g. `tr`, `tee`, `sed`, `awk`):
+            # mark stdout as unknown so downstream shell consumers fail closed.
+            out_candidates.append(_UNMODELED_STDOUT)
         for out_str in out_candidates:
             if out_str not in seen:
                 seen.add(out_str)
@@ -2348,6 +2626,129 @@ def _apply_arith_side_effects(arith_exprs: tuple[str, ...], state: _GuardEnvStat
                 _apply_var_assignment(state, vname, "1", value_unknown=True)
 
 
+def _extract_param_assigns_from_text(text: str) -> list[tuple[str, str, bool]]:
+    """Extract `(var_name, rhs_text, is_colon_eq)` from `${NAME:=word}` / `${NAME=word}`."""
+    if "${" not in text:
+        return []
+    out: list[tuple[str, str, bool]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        idx = text.find("${", i)
+        if idx == -1:
+            break
+        j = idx + 2
+        name_start = j
+        while j < n and (text[j].isalnum() or text[j] == "_"):
+            j += 1
+        vname = text[name_start:j]
+        if not vname or not SHELL_IDENT_RE.fullmatch(vname):
+            i = idx + 2
+            continue
+        is_colon_eq = False
+        if j + 1 < n and text[j : j + 2] == ":=":
+            is_colon_eq = True
+            rhs_start = j + 2
+        elif j < n and text[j] == "=":
+            rhs_start = j + 1
+        else:
+            i = j
+            continue
+        # Scan matching `}` respecting nested `${...}`, escapes, and quotes.
+        depth = 1
+        k = rhs_start
+        q: str | None = None
+        while k < n and depth > 0:
+            c = text[k]
+            if q == "'":
+                if c == "'":
+                    q = None
+                k += 1
+                continue
+            if q == '"':
+                if c == "\\" and k + 1 < n:
+                    k += 2
+                    continue
+                if c == '"':
+                    q = None
+                k += 1
+                continue
+            if c == "\\" and k + 1 < n:
+                k += 2
+                continue
+            if c in {"'", '"'}:
+                q = c
+                k += 1
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        rhs = text[rhs_start:k]
+        # Recursively check nested `${...}` inside RHS before outer assignment.
+        if "${" in rhs:
+            out.extend(_extract_param_assigns_from_text(rhs))
+        out.append((vname, rhs, is_colon_eq))
+        i = k + 1
+    return out
+
+
+def _extract_param_assigns_from_tokens(tokens: list[Token]) -> list[tuple[str, str, bool]]:
+    """Extract parameter-expansion assignments from expandable (`'u'`/`'d'`) token fragments."""
+    out: list[tuple[str, str, bool]] = []
+    for tok in tokens:
+        if tok.is_redir:
+            continue
+        for frag, kind in _token_parts(tok):
+            if kind in {"u", "d"} and "${" in frag:
+                out.extend(_extract_param_assigns_from_text(frag))
+    return out
+
+
+def _apply_param_assign_side_effects(
+    assigns: list[tuple[str, str, bool]], state: _GuardEnvState
+) -> None:
+    """Apply side effects of `${NAME:=word}` / `${NAME=word}` assignments to `state`."""
+    for vname, rhs, is_colon_eq in assigns:
+        if vname in state.must_readonly_vars:
+            continue
+        # Determine whether the assignment can take effect.
+        if vname in MIGRATE_CONSENT_ENV_VARS:
+            # If already definitely non-empty, neither `=` nor `:=` overwrites it.
+            if vname in state.shell_migrate_vars:
+                continue
+            if rhs == "":
+                continue
+            val_unknown = "$" in rhs or "`" in rhs
+            _apply_var_assignment(state, vname, rhs, value_unknown=val_unknown)
+            continue
+
+        existing = state.var_values.get(vname)
+        if existing is not None:
+            # Known non-empty values prevent overwrite; empty value allows `:=` but not `=`.
+            if None not in existing:
+                if all(v != "" for v in existing):
+                    continue
+                if not is_colon_eq and all(v == "" for v in existing):
+                    continue
+        if rhs == "":
+            continue
+        val_unknown = "$" in rhs or "`" in rhs
+        # Strip simple surrounding quotes on literal RHS (e.g. `${x:="schema"}`).
+        clean_rhs = rhs
+        if len(clean_rhs) >= 2 and clean_rhs[0] == clean_rhs[-1] and clean_rhs[0] in {"'", '"'}:
+            clean_rhs = clean_rhs[1:-1]
+        if existing is None or (None not in existing and all(v == "" for v in existing) and is_colon_eq):
+            _apply_var_assignment(state, vname, clean_rhs, value_unknown=val_unknown)
+        else:
+            branch = state.copy()
+            _apply_var_assignment(branch, vname, clean_rhs, value_unknown=val_unknown)
+            state.copy_from(state.join(branch))
+
+
 def _update_env_builtin(
     cmd_name: str,
     args: list[Token],
@@ -2502,6 +2903,8 @@ def _update_env_builtin(
                                 state.marked_for_export.add(tok.text)
                         if tok.text in state.frame_entry_var_values:
                             state.var_values[tok.text] = state.frame_entry_var_values[tok.text]
+                        elif tok.text == "IFS":
+                            state.var_values.pop("IFS", None)
                         elif (
                             tok.text in state.var_values
                             or len(state.var_values) < MAX_TRACKED_VARS
@@ -2514,7 +2917,9 @@ def _update_env_builtin(
                             state.marked_for_export.discard(tok.text)
                         else:
                             state.marked_for_export.discard(tok.text)
-                        if (
+                        if tok.text == "IFS":
+                            state.var_values.pop("IFS", None)
+                        elif (
                             tok.text in state.var_values
                             or len(state.var_values) < MAX_TRACKED_VARS
                         ):
@@ -2537,12 +2942,14 @@ def _update_env_builtin(
             if tok.text == "--":
                 k += 1
                 break
-            if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
-                if "f" in tok.text[1:]:
-                    is_func = True
-                k += 1
-                continue
             if tok.text.startswith("--"):
+                return
+            if tok.text.startswith("-") and len(tok.text) > 1:
+                flags = tok.text[1:]
+                if not set(flags) <= {"a", "A", "f", "p"}:
+                    return
+                if "f" in flags:
+                    is_func = True
                 k += 1
                 continue
             break
@@ -3090,6 +3497,76 @@ def _handle_printf_builtin(toks: list[Token], cmd_idx: int, state: _GuardEnvStat
         _apply_var_assignment(state, var_base, "1", value_unknown=True)
 
 
+def _consume_bd_short_cluster(flag_text: str) -> tuple[bool, bool]:
+    """Parse a `bd` short-flag cluster (e.g. `-qC`, `-qC/tmp`, `-qh`).
+
+    Returns `(saw_help, consumes_next_arg)`.
+    """
+    if not flag_text.startswith("-") or flag_text.startswith("--") or len(flag_text) <= 1:
+        return False, False
+    flags = flag_text[1:]
+    saw_help = False
+    for fi, ch in enumerate(flags):
+        if ch == "h":
+            saw_help = True
+        elif ch == "C":
+            # `-C` takes a directory value: attached if more chars follow, else next argv.
+            return saw_help, (fi + 1 >= len(flags))
+    return saw_help, False
+
+
+def _tokenize_xargs_default_input(text: str) -> list[str] | None:
+    """Tokenize default `xargs` input honoring single/double quotes and backslash escapes.
+
+    Returns `None` on unclosed quotes or malformed input so callers fail closed.
+    """
+    items: list[str] = []
+    buf: list[str] = []
+    in_word = False
+    quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if ch == "\n":
+                # Unterminated quote before newline in xargs input.
+                return None
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch in " \t\n\r":
+            if in_word:
+                items.append("".join(buf))
+                buf.clear()
+                in_word = False
+            i += 1
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            in_word = True
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 < n:
+                buf.append(text[i + 1])
+                in_word = True
+                i += 2
+                continue
+            return None
+        buf.append(ch)
+        in_word = True
+        i += 1
+    if quote is not None:
+        return None
+    if in_word:
+        items.append("".join(buf))
+    return items
+
+
 def _is_unrelated_simple_command(tokens: list[Token], state: _GuardEnvState) -> bool:
     """Return True if `tokens` is statically known to be unrelated to `bd`, shells, or env mutation."""
     k = 0
@@ -3103,7 +3580,7 @@ def _is_unrelated_simple_command(tokens: list[Token], state: _GuardEnvState) -> 
             continue
         if tok.assign_prefix_unquoted:
             return False
-        if _token_is_unresolved(tok):
+        if _token_is_dynamic_or_glob(tok) or _token_has_unquoted_brace(tok):
             return False
         cmd = tok.text
         base = os.path.basename(cmd)
@@ -3126,7 +3603,7 @@ def _is_unrelated_simple_command(tokens: list[Token], state: _GuardEnvState) -> 
                 if t.is_redir:
                     j += 2
                     continue
-                if _token_is_unresolved(t):
+                if _token_is_dynamic_or_glob(t) or _token_has_unquoted_brace(t):
                     return False
                 if t.text in {"-h", "--help"}:
                     return True
@@ -3136,6 +3613,12 @@ def _is_unrelated_simple_command(tokens: list[Token], state: _GuardEnvState) -> 
                 if t.text in BD_VALUE_FLAGS:
                     j += 2
                     continue
+                if t.text.startswith("-") and not t.text.startswith("--") and len(t.text) > 1:
+                    saw_h, takes_val = _consume_bd_short_cluster(t.text)
+                    if saw_h:
+                        return True
+                    j += 2 if takes_val else 1
+                    continue
                 if t.text in BD_BOOL_FLAGS or t.text.startswith("-"):
                     j += 1
                     continue
@@ -3143,7 +3626,7 @@ def _is_unrelated_simple_command(tokens: list[Token], state: _GuardEnvState) -> 
             if j >= len(tokens):
                 return True
             sub_tok = tokens[j]
-            if _token_is_unresolved(sub_tok):
+            if _token_is_dynamic_or_glob(sub_tok) or _token_has_unquoted_brace(sub_tok):
                 return False
             return sub_tok.text not in {"edit", "migrate"}
         return True
@@ -3856,6 +4339,10 @@ def _segment_guard_reason_expanded(
             null_delim = False
             custom_delim: str | None = None
             no_run_if_empty = False
+            max_args: int | None = None
+            max_lines: int | None = None
+            has_max_chars = False
+            bad_batch_opt = False
             xargs_query_only = False
             while xargs_j < len(toks):
                 w = toks[xargs_j]
@@ -3894,6 +4381,42 @@ def _segment_guard_reason_expanded(
                     custom_delim = w.text.split("=", 1)[1]
                     xargs_j += 1
                     continue
+                if w.text == "--max-args" or w.text.startswith("--max-args="):
+                    raw_n = (
+                        w.text.split("=", 1)[1]
+                        if "=" in w.text
+                        else (toks[xargs_j + 1].text if xargs_j + 1 < len(toks) else "")
+                    )
+                    try:
+                        parsed_n = int(raw_n)
+                        if parsed_n > 0:
+                            max_args = parsed_n
+                        else:
+                            bad_batch_opt = True
+                    except ValueError:
+                        bad_batch_opt = True
+                    xargs_j += 1 if "=" in w.text else 2
+                    continue
+                if w.text == "--max-lines":
+                    max_lines = 1
+                    xargs_j += 1
+                    continue
+                if w.text.startswith("--max-lines="):
+                    raw_l = w.text.split("=", 1)[1]
+                    try:
+                        parsed_l = int(raw_l) if raw_l else 1
+                        if parsed_l > 0:
+                            max_lines = parsed_l
+                        else:
+                            bad_batch_opt = True
+                    except ValueError:
+                        bad_batch_opt = True
+                    xargs_j += 1
+                    continue
+                if w.text == "--max-chars" or w.text.startswith("--max-chars="):
+                    has_max_chars = True
+                    xargs_j += 1 if "=" in w.text else 2
+                    continue
                 if w.text in XARGS_LONG_VAL_FLAGS:
                     xargs_j += 2
                     continue
@@ -3914,6 +4437,21 @@ def _segment_guard_reason_expanded(
                             no_run_if_empty = True
                             fi += 1
                             continue
+                        if ch == "l":
+                            # GNU `-l[max-lines]` (optional attached count; defaults to 1)
+                            rest_l = flags[fi + 1 :]
+                            if rest_l:
+                                try:
+                                    parsed_l = int(rest_l)
+                                    if parsed_l > 0:
+                                        max_lines = parsed_l
+                                    else:
+                                        bad_batch_opt = True
+                                except ValueError:
+                                    bad_batch_opt = True
+                            else:
+                                max_lines = 1
+                            break
                         if ch in XARGS_SHORT_VAL_FLAGS:
                             if fi + 1 < len(flags):
                                 fval = flags[fi + 1 :]
@@ -3926,6 +4464,26 @@ def _segment_guard_reason_expanded(
                                 replace_str = fval or "{}"
                             elif ch == "d":
                                 custom_delim = fval
+                            elif ch == "n":
+                                try:
+                                    parsed_n = int(fval)
+                                    if parsed_n > 0:
+                                        max_args = parsed_n
+                                    else:
+                                        bad_batch_opt = True
+                                except ValueError:
+                                    bad_batch_opt = True
+                            elif ch == "L":
+                                try:
+                                    parsed_l = int(fval)
+                                    if parsed_l > 0:
+                                        max_lines = parsed_l
+                                    else:
+                                        bad_batch_opt = True
+                                except ValueError:
+                                    bad_batch_opt = True
+                            elif ch == "s":
+                                has_max_chars = True
                             break
                         fi += 1
                     xargs_j += consumed
@@ -3936,6 +4494,26 @@ def _segment_guard_reason_expanded(
             launched_base = _non_redir_tokens(toks[xargs_j:])
             if not launched_base:
                 return None, None
+            child_state = _GuardEnvState(
+                exported_migrate_vars=set(cmd_migrate_vars),
+                shell_migrate_vars=set(cmd_migrate_vars),
+                marked_for_export=set(cmd_migrate_vars) | set(cmd_exported_var_values.keys()),
+                functions=dict(cmd_exported_funcs),
+                exported_functions=set(cmd_exported_funcs.keys()),
+                var_values=dict(cmd_exported_var_values),
+            )
+            # If the launched command is statically unrelated (e.g. `xargs echo` or `xargs bd show`),
+            # skip input expansion — accounting for appended/replaced xargs arguments.
+            dyn_tok = Token("$xargs_arg", quoted=False, parts=(("$xargs_arg", "u"),))
+            if replace_str is not None:
+                probe_cmd = [
+                    dyn_tok if replace_str in t.text else t for t in launched_base
+                ]
+            else:
+                probe_cmd = list(launched_base) + [dyn_tok, dyn_tok]
+            if _is_unrelated_simple_command(probe_cmd, child_state):
+                return None, None
+
             eff_stdins, is_devnull = _resolve_effective_stdin(
                 toks,
                 heredoc_bodies,
@@ -3948,17 +4526,8 @@ def _segment_guard_reason_expanded(
             )
             if not eff_stdins and is_devnull:
                 eff_stdins = ("",)
-            child_state = _GuardEnvState(
-                exported_migrate_vars=set(cmd_migrate_vars),
-                shell_migrate_vars=set(cmd_migrate_vars),
-                marked_for_export=set(cmd_migrate_vars) | set(cmd_exported_var_values.keys()),
-                functions=dict(cmd_exported_funcs),
-                exported_functions=set(cmd_exported_funcs.keys()),
-                var_values=dict(cmd_exported_var_values),
-            )
-            dyn_tok = Token("$xargs_arg", quoted=False, parts=(("$xargs_arg", "u"),))
             candidate_cmds: list[list[Token]] = []
-            if eff_stdins and _UNMODELED_STDOUT not in eff_stdins:
+            if eff_stdins and _UNMODELED_STDOUT not in eff_stdins and not bad_batch_opt:
                 for sin in eff_stdins:
                     if replace_str is not None:
                         lines = [ln for ln in sin.splitlines() if ln.strip()]
@@ -3966,7 +4535,9 @@ def _segment_guard_reason_expanded(
                             if not no_run_if_empty:
                                 candidate_cmds.append(list(launched_base))
                         else:
-                            for ln in lines[:MAX_EXPAND_COMBINATIONS]:
+                            if len(lines) > MAX_EXPAND_COMBINATIONS:
+                                raise _GuardLimitExceeded()
+                            for ln in lines:
                                 rep_cmd = [
                                     Token(
                                         t.text.replace(replace_str, ln),
@@ -3979,19 +4550,52 @@ def _segment_guard_reason_expanded(
                                 ]
                                 candidate_cmds.append(rep_cmd)
                     else:
-                        if null_delim:
-                            items_x = [p for p in sin.split("\x00") if p]
-                        elif custom_delim is not None:
-                            sep_x, _ = _decode_shell_escapes(custom_delim, mode="printf_fmt")
-                            items_x = [p for p in sin.split(sep_x or custom_delim) if p]
+                        batches: list[list[str]] = []
+                        parse_failed = False
+                        if max_lines is not None and not null_delim and custom_delim is None:
+                            non_empty_lines = [ln for ln in sin.splitlines() if ln.strip()]
+                            for li in range(0, len(non_empty_lines), max_lines):
+                                chunk_text = "\n".join(non_empty_lines[li : li + max_lines])
+                                parsed_chunk = _tokenize_xargs_default_input(chunk_text)
+                                if parsed_chunk is None:
+                                    parse_failed = True
+                                    break
+                                if parsed_chunk:
+                                    batches.append(parsed_chunk)
                         else:
-                            items_x = sin.split()
-                        if not items_x and no_run_if_empty:
+                            if null_delim:
+                                items_x: list[str] | None = [p for p in sin.split("\x00") if p]
+                            elif custom_delim is not None:
+                                sep_x, _ = _decode_shell_escapes(custom_delim, mode="printf_fmt")
+                                items_x = [p for p in sin.split(sep_x or custom_delim) if p]
+                            else:
+                                items_x = _tokenize_xargs_default_input(sin)
+                            if items_x is None:
+                                parse_failed = True
+                            elif items_x:
+                                if max_args is not None:
+                                    for bi in range(0, len(items_x), max_args):
+                                        batches.append(items_x[bi : bi + max_args])
+                                else:
+                                    batches.append(items_x)
+                                    if has_max_chars:
+                                        # `-s` may split before any item; check single-item starts too.
+                                        for single_it in items_x:
+                                            batches.append([single_it])
+                        if parse_failed:
+                            candidate_cmds.append(list(launched_base) + [dyn_tok])
                             continue
-                        candidate_cmds.append(
-                            list(launched_base)
-                            + [Token(w, quoted=True, parts=((w, "s"),)) for w in items_x]
-                        )
+                        if not batches:
+                            if not no_run_if_empty:
+                                candidate_cmds.append(list(launched_base))
+                            continue
+                        if len(batches) > MAX_EXPAND_COMBINATIONS:
+                            raise _GuardLimitExceeded()
+                        for batch in batches:
+                            candidate_cmds.append(
+                                list(launched_base)
+                                + [Token(w, quoted=True, parts=((w, "s"),)) for w in batch]
+                            )
             else:
                 if replace_str is not None:
                     rep_cmd = [
@@ -4060,14 +4664,21 @@ def _segment_guard_reason_expanded(
             return None, None
 
         if not saw_external_wrapper and tok.text == "return" and allow_return:
+            pre_state = state.copy()
             if not saw_wrapper and leading_assigns:
                 for name, is_append, val, val_unknown in leading_assigns:
                     _apply_var_assignment(
                         state, name, val, append=is_append, value_unknown=val_unknown
                     )
+            if fallible_redir:
+                if eval_sink is not None:
+                    eval_sink.returned_states.append(state.copy())
+                state.copy_from(pre_state)
+                return None, None
             return None, ("return", 0)
 
         if not saw_external_wrapper and tok.text in {"break", "continue"} and loop_depth > 0:
+            pre_state = state.copy()
             if not saw_wrapper and leading_assigns:
                 for name, is_append, val, val_unknown in leading_assigns:
                     _apply_var_assignment(
@@ -4086,6 +4697,14 @@ def _segment_guard_reason_expanded(
                         level = min(parsed_lvl, loop_depth)
                 except ValueError:
                     pass
+            if fallible_redir:
+                if eval_sink is not None:
+                    if tok.text == "break":
+                        eval_sink.break_events.append((level, state.copy()))
+                    else:
+                        eval_sink.continue_events.append((level, state.copy()))
+                state.copy_from(pre_state)
+                return None, None
             return None, (tok.text, level)
 
         if not saw_external_wrapper and tok.text == "eval":
@@ -4118,43 +4737,62 @@ def _segment_guard_reason_expanded(
                     force_export=True,
                     value_unknown=val_unknown,
                 )
-            eval_items = _normalize_shell_items(tokenize_shell_units(eval_script))
-            sub_eval = _GuardFlowEvaluator(
-                eval_items,
-                depth=depth + 1,
-                call_stack=call_stack,
-                allow_local_decl=allow_local_decl,
-                allow_return=allow_return,
-                loop_depth=loop_depth,
+            eval_stdins, _ = _resolve_effective_stdin(
+                toks,
+                heredoc_bodies,
+                piped_stdin,
+                target_fd=0,
+                heredoc_quoted=heredoc_quoted,
+                state=state,
                 budget=active_budget,
-                inherited_stdin=piped_stdin,
+                depth=depth,
             )
-            reason, fallthrough = sub_eval.eval_list(eval_state)
-            if reason is not None:
-                return reason, None
-            if eval_sink is not None:
-                for rs in sub_eval.returned_states:
-                    eval_sink.returned_states.append(
-                        _restore_prefix_vars(caller_snapshot, rs, prefix_names)
+            eval_items = _normalize_shell_items(tokenize_shell_units(eval_script))
+            eval_stdin_choices: tuple[str | None, ...] = eval_stdins if eval_stdins else (None,)
+            eval_fallthroughs: list[_GuardEnvState] = []
+            any_cf = False
+            for es in eval_stdin_choices:
+                sub_eval = _GuardFlowEvaluator(
+                    eval_items,
+                    depth=depth + 1,
+                    call_stack=call_stack,
+                    allow_local_decl=allow_local_decl,
+                    allow_return=allow_return,
+                    loop_depth=loop_depth,
+                    budget=active_budget,
+                    inherited_stdin=es,
+                )
+                reason, fallthrough = sub_eval.eval_list(eval_state.copy())
+                if reason is not None:
+                    return reason, None
+                if eval_sink is not None:
+                    for rs in sub_eval.returned_states:
+                        eval_sink.returned_states.append(
+                            _restore_prefix_vars(caller_snapshot, rs, prefix_names)
+                        )
+                    for lvl, bs in sub_eval.break_events:
+                        eval_sink.break_events.append(
+                            (lvl, _restore_prefix_vars(caller_snapshot, bs, prefix_names))
+                        )
+                    for lvl, cs in sub_eval.continue_events:
+                        eval_sink.continue_events.append(
+                            (lvl, _restore_prefix_vars(caller_snapshot, cs, prefix_names))
+                        )
+                if sub_eval.returned_states or sub_eval.break_events or sub_eval.continue_events:
+                    any_cf = True
+                if fallthrough is not None:
+                    eval_fallthroughs.append(
+                        _restore_prefix_vars(caller_snapshot, fallthrough, prefix_names)
                     )
-                for lvl, bs in sub_eval.break_events:
-                    eval_sink.break_events.append(
-                        (lvl, _restore_prefix_vars(caller_snapshot, bs, prefix_names))
-                    )
-                for lvl, cs in sub_eval.continue_events:
-                    eval_sink.continue_events.append(
-                        (lvl, _restore_prefix_vars(caller_snapshot, cs, prefix_names))
-                    )
-            has_cf = bool(
-                sub_eval.returned_states or sub_eval.break_events or sub_eval.continue_events
-            )
-            if fallthrough is None and has_cf and not fallible_redir:
+            if not eval_fallthroughs and any_cf and not fallible_redir:
                 # `eval` definitely returned/broke/continued — signal unreachable fallthrough.
                 return None, ("eval_terminated", 0)
-            if fallthrough is None:
+            if not eval_fallthroughs:
                 restored = caller_snapshot
             else:
-                restored = _restore_prefix_vars(caller_snapshot, fallthrough, prefix_names)
+                restored = eval_fallthroughs[0]
+                for ef in eval_fallthroughs[1:]:
+                    restored = restored.join(ef)
                 if fallible_redir:
                     restored = caller_snapshot.join(restored)
             state.copy_from(restored)
@@ -4303,8 +4941,18 @@ def _segment_guard_reason_expanded(
                     child_arg0 = operands[1] if len(operands) >= 2 else None
                     child_pos = tuple(operands[2:]) if len(operands) >= 3 else ()
                     _check_pos_args_bounds(child_pos)
-                    return (
-                        guard_block_reason(
+                    c_stdins, _ = _resolve_effective_stdin(
+                        toks,
+                        heredoc_bodies,
+                        piped_stdin,
+                        target_fd=0,
+                        heredoc_quoted=heredoc_quoted,
+                        state=state,
+                        budget=active_budget,
+                        depth=depth,
+                    )
+                    for cs in c_stdins if c_stdins else (None,):
+                        reason = guard_block_reason(
                             script,
                             depth=depth + 1,
                             inherited_migrate_vars=frozenset(cmd_migrate_vars),
@@ -4314,9 +4962,10 @@ def _segment_guard_reason_expanded(
                             arg0=child_arg0,
                             inherited_var_values=cmd_exported_var_values,
                             budget=active_budget,
-                        ),
-                        None,
-                    )
+                            inherited_stdin=cs,
+                        )
+                        if reason is not None:
+                            return reason, None
                 return None, None
 
             # No `-c`: if reading stdin (`bash`, `bash -s args...`), resolve the
@@ -4370,7 +5019,12 @@ def _segment_guard_reason_expanded(
 
     cmd_tok = toks[idx]
     is_known_bd = os.path.basename(cmd_tok.text) == "bd"
-    is_unresolved_cmd = not is_known_bd and _token_is_unresolved(cmd_tok)
+    can_be_bd_glob = (
+        not is_known_bd
+        and _token_has_unquoted_glob(cmd_tok)
+        and fnmatch.fnmatchcase("bd", os.path.basename(cmd_tok.text))
+    )
+    is_unresolved_cmd = not is_known_bd and _token_is_dynamic_or_glob(cmd_tok)
     if not is_known_bd and not is_unresolved_cmd:
         return None, None
 
@@ -4392,6 +5046,12 @@ def _segment_guard_reason_expanded(
         if tok.text in BD_VALUE_FLAGS:
             idx += 2
             continue
+        if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+            saw_h, takes_val = _consume_bd_short_cluster(tok.text)
+            if saw_h:
+                return None, None
+            idx += 2 if takes_val else 1
+            continue
         if tok.text in BD_BOOL_FLAGS:
             idx += 1
             continue
@@ -4410,8 +5070,8 @@ def _segment_guard_reason_expanded(
     subcmd = subcmd_tok.text
     rest = toks[idx + 1 :]
 
-    if is_known_bd and _token_is_unresolved(subcmd_tok):
-        # Conservatively reject unresolved `bd` subcommands unless help is requested.
+    if (is_known_bd or can_be_bd_glob) and _token_is_dynamic_or_glob(subcmd_tok):
+        # Conservatively reject unresolved/glob `bd` subcommands unless help is requested.
         k = 0
         while k < len(rest):
             tok = rest[k]
@@ -4425,10 +5085,16 @@ def _segment_guard_reason_expanded(
             if tok.text in BD_VALUE_FLAGS:
                 k += 2
                 continue
+            if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+                saw_h, takes_val = _consume_bd_short_cluster(tok.text)
+                if saw_h:
+                    return None, None
+                k += 2 if takes_val else 1
+                continue
             k += 1
         return BD_MIGRATE_BLOCK_MESSAGE, None
 
-    if subcmd == "edit" and is_known_bd:
+    if subcmd == "edit" and (is_known_bd or can_be_bd_glob):
         # Allow `bd edit --help` / `bd edit -h`.
         k = 0
         while k < len(rest):
@@ -4442,6 +5108,12 @@ def _segment_guard_reason_expanded(
                 return None, None
             if tok.text in BD_VALUE_FLAGS:
                 k += 2
+                continue
+            if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+                saw_h, takes_val = _consume_bd_short_cluster(tok.text)
+                if saw_h:
+                    return None, None
+                k += 2 if takes_val else 1
                 continue
             k += 1
         return BD_EDIT_BLOCK_MESSAGE, None
@@ -4476,7 +5148,15 @@ def _segment_guard_reason_expanded(
             if tok.text in BD_VALUE_FLAGS:
                 k += 2
                 continue
-            if _token_is_unresolved(tok):
+            if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+                saw_h, takes_val = _consume_bd_short_cluster(tok.text)
+                if saw_h:
+                    saw_help = True
+                if _token_is_dynamic_or_glob(tok):
+                    saw_unresolved = True
+                k += 2 if takes_val else 1
+                continue
+            if _token_is_dynamic_or_glob(tok):
                 saw_unresolved = True
             if tok.text.startswith("-"):
                 k += 1
@@ -4568,7 +5248,7 @@ def _normalize_shell_items(items: list[ShellItem]) -> list[ShellItem]:
 def _is_redirect_only_segment(seg: ShellSegment) -> bool:
     """Return True if `seg` contains only redirections (e.g. after `)`, `fi`, `}`)."""
     if not seg.tokens:
-        return True
+        return not seg.arith_exprs and bool(seg.heredoc_bodies or seg.heredoc_substitutions)
     k = 0
     while k < len(seg.tokens):
         if seg.tokens[k].is_redir:
@@ -4660,17 +5340,97 @@ class _GuardFlowEvaluator:
                     return reason
         return None
 
-    def _consume_trailing_redirs(self, state: _GuardEnvState) -> str | None:
+    def _skip_trailing_redirs(self) -> None:
         while self.pos < len(self.items):
             item = self.items[self.pos]
             if isinstance(item, ShellSegment) and _is_redirect_only_segment(item):
                 self.pos += 1
-                reason = self._eval_subs(item.substitutions, state)
-                if reason is not None:
-                    return reason
                 continue
             break
-        return None
+
+    def _peek_compound_trailing_redirs(self, open_pos: int) -> list[ShellSegment]:
+        """Scan ahead past the compound command at `open_pos` and return its trailing redir segments."""
+        closers = {
+            "(": ")",
+            "{": "}",
+            "if": "fi",
+            "while": "done",
+            "until": "done",
+            "for": "done",
+            "case": "esac",
+        }
+        if open_pos >= len(self.items):
+            return []
+        first = self.items[open_pos]
+        if not isinstance(first, ShellOp) or first.op not in closers:
+            return []
+        stack: list[str] = [closers[first.op]]
+        p = open_pos + 1
+        n = len(self.items)
+        while p < n and stack:
+            it = self.items[p]
+            p += 1
+            if not isinstance(it, ShellOp):
+                continue
+            op = it.op
+            if op == stack[-1]:
+                stack.pop()
+                continue
+            if op == ")" and stack[-1] == "esac":
+                continue
+            if op in closers:
+                stack.append(closers[op])
+        if stack:
+            return []
+        redirs: list[ShellSegment] = []
+        while p < n:
+            nxt = self.items[p]
+            if isinstance(nxt, ShellSegment) and _is_redirect_only_segment(nxt):
+                redirs.append(nxt)
+                p += 1
+                continue
+            break
+        return redirs
+
+    def _prepare_compound_redirs(
+        self,
+        open_pos: int,
+        entry: _GuardEnvState,
+        eff_cmd_stdin: str | None,
+    ) -> tuple[str | None, tuple[str, ...], bool]:
+        """Evaluate a compound command's trailing redirections against `entry` before its body.
+
+        Returns `(block_reason, effective_stdin_variants, has_fallible_redir)`.
+        """
+        redir_segs = self._peek_compound_trailing_redirs(open_pos)
+        all_toks: list[Token] = []
+        all_hd_bodies: list[str] = []
+        all_hd_quoted: list[bool] = []
+        for rseg in redir_segs:
+            reason = self._eval_subs(rseg.substitutions, entry)
+            if reason is not None:
+                return reason, (), False
+            if rseg.arith_exprs:
+                _apply_arith_side_effects(rseg.arith_exprs, entry)
+            p_assigns = _extract_param_assigns_from_tokens(list(rseg.tokens))
+            if p_assigns:
+                _apply_param_assign_side_effects(p_assigns, entry)
+            exp_r = _expand_token_variants(list(rseg.tokens), entry, self.budget, depth=self.depth)
+            all_toks.extend(exp_r[0] if exp_r else list(rseg.tokens))
+            all_hd_bodies.extend(rseg.heredoc_bodies)
+            all_hd_quoted.extend(rseg.heredoc_quoted)
+        c_stdins, _ = _resolve_effective_stdin(
+            all_toks,
+            tuple(all_hd_bodies),
+            eff_cmd_stdin,
+            target_fd=0,
+            heredoc_quoted=tuple(all_hd_quoted),
+            state=entry,
+            budget=self.budget,
+            depth=self.depth,
+        )
+        c_fallible = _has_fallible_redir(all_toks)
+        return None, c_stdins, c_fallible
 
     def _capture_compound_body(self) -> tuple[ShellItem, ...]:
         """Capture one compound or simple command body without executing it."""
@@ -4878,21 +5638,20 @@ class _GuardFlowEvaluator:
         self.allow_return = False
         self.loop_depth = 0
         last_state: _GuardEnvState | None = first_state
-        piped_stdins: tuple[str, ...] = (
-            _extract_static_stdout(
-                stage_item,
-                state,
-                self.budget,
-                piped_stdin=saved_stdin,
-                include_stderr=(pipe_op == "|&"),
-                depth=self.depth,
-            )
-            if (
-                stage_item is not None
-                and _pipeline_has_stdin_consumer(self.items, self.pos, state)
-            )
-            else ()
-        )
+        if stage_item is not None and _pipeline_has_stdin_consumer(self.items, self.pos, state):
+            if isinstance(stage_item, ShellOp):
+                piped_stdins: tuple[str, ...] = (_UNMODELED_STDOUT,)
+            else:
+                piped_stdins = _extract_static_stdout(
+                    stage_item,
+                    state,
+                    self.budget,
+                    piped_stdin=saved_stdin,
+                    include_stderr=(pipe_op == "|&"),
+                    depth=self.depth,
+                )
+        else:
+            piped_stdins = ()
         try:
             while self._peek_op() in {"|", "|&"}:
                 self.pos += 1
@@ -4923,21 +5682,24 @@ class _GuardFlowEvaluator:
                     and next_item is not None
                     and _pipeline_has_stdin_consumer(self.items, self.pos, state)
                 ):
-                    next_stdins: list[str] = []
-                    seen_stdins: set[str] = set()
-                    for ps in in_stdins:
-                        for out_s in _extract_static_stdout(
-                            next_item,
-                            state,
-                            self.budget,
-                            piped_stdin=ps,
-                            include_stderr=(next_pipe_op == "|&"),
-                            depth=self.depth,
-                        ):
-                            if out_s not in seen_stdins:
-                                seen_stdins.add(out_s)
-                                next_stdins.append(out_s)
-                    piped_stdins = tuple(next_stdins)
+                    if isinstance(next_item, ShellOp):
+                        piped_stdins = (_UNMODELED_STDOUT,)
+                    else:
+                        next_stdins: list[str] = []
+                        seen_stdins: set[str] = set()
+                        for ps in in_stdins:
+                            for out_s in _extract_static_stdout(
+                                next_item,
+                                state,
+                                self.budget,
+                                piped_stdin=ps,
+                                include_stderr=(next_pipe_op == "|&"),
+                                depth=self.depth,
+                            ):
+                                if out_s not in seen_stdins:
+                                    seen_stdins.add(out_s)
+                                    next_stdins.append(out_s)
+                        piped_stdins = tuple(next_stdins)
                 else:
                     piped_stdins = ()
         finally:
@@ -4959,183 +5721,244 @@ class _GuardFlowEvaluator:
 
         if isinstance(item, ShellOp):
             op = item.op
+            compound_open_pos = self.pos
+            if op in {"(", "{", "if", "while", "until", "for", "case"}:
+                entry = state.copy()
+                redir_reason, c_stdins, c_fallible = self._prepare_compound_redirs(
+                    compound_open_pos, entry, eff_cmd_stdin
+                )
+                if redir_reason is not None:
+                    return redir_reason, state
+                c_stdin_choices: tuple[str | None, ...] = c_stdins if c_stdins else (None,)
+            else:
+                return None, state
+
             if op == "(":
                 self.pos += 1
-                entry = state.copy()
+                body_start = self.pos
+                body_end = body_start
                 saved_ret = self.allow_return
                 saved_loop = self.loop_depth
                 saved_stdin = self.inherited_stdin
                 self.allow_return = False
                 self.loop_depth = 0
-                self.inherited_stdin = eff_cmd_stdin
                 try:
-                    reason, _ = self.eval_list(entry.copy(), stop_ops=frozenset({")"}))
+                    for cs in c_stdin_choices:
+                        self.pos = body_start
+                        self.inherited_stdin = cs
+                        reason, _ = self.eval_list(entry.copy(), stop_ops=frozenset({")"}))
+                        if reason is not None:
+                            return reason, state
+                        body_end = self.pos
                 finally:
                     self.allow_return = saved_ret
                     self.loop_depth = saved_loop
                     self.inherited_stdin = saved_stdin
-                if reason is not None:
-                    return reason, state
+                self.pos = body_end
                 if self._peek_op() == ")":
                     self.pos += 1
-                redir_reason = self._consume_trailing_redirs(entry)
-                return redir_reason, entry
+                self._skip_trailing_redirs()
+                return None, entry
 
             if op == "{":
                 self.pos += 1
-                entry = state.copy()
+                body_start = self.pos
+                body_end = body_start
                 saved_stdin = self.inherited_stdin
-                self.inherited_stdin = eff_cmd_stdin
+                out: _GuardEnvState | None = None
                 try:
-                    reason, out = self.eval_list(entry.copy(), stop_ops=frozenset({"}"}))
+                    for cs in c_stdin_choices:
+                        self.pos = body_start
+                        self.inherited_stdin = cs
+                        reason, branch_out = self.eval_list(
+                            entry.copy(), stop_ops=frozenset({"}"})
+                        )
+                        if reason is not None:
+                            return reason, state
+                        body_end = self.pos
+                        if branch_out is not None:
+                            out = branch_out if out is None else out.join(branch_out)
                 finally:
                     self.inherited_stdin = saved_stdin
-                if reason is not None:
-                    return reason, state
+                self.pos = body_end
                 if self._peek_op() == "}":
                     self.pos += 1
-                redir_reason = self._consume_trailing_redirs(entry)
-                return redir_reason, out
+                self._skip_trailing_redirs()
+                if c_fallible:
+                    out = entry.join(out) if out is not None else entry.copy()
+                return None, out
 
             if op == "if":
                 self.pos += 1
-                entry = state.copy()
-                cond_state: _GuardEnvState | None = entry.copy()
-                branch_exits: list[_GuardEnvState] = []
-                saw_else = False
-                while self.pos < len(self.items) and cond_state is not None:
-                    reason, after_cond = self.eval_list(
-                        cond_state, stop_ops=frozenset({"then", "fi"})
-                    )
-                    if reason is not None:
-                        return reason, state
-                    if after_cond is None:
-                        self._skip_to_stop(frozenset({"fi"}))
-                        saw_else = True
-                        break
-                    if self._peek_op() == "then":
-                        self.pos += 1
-                        reason, branch_out = self.eval_list(
-                            after_cond.copy(), stop_ops=frozenset({"elif", "else", "fi"})
-                        )
-                        if reason is not None:
-                            return reason, state
-                        if branch_out is not None:
-                            branch_exits.append(branch_out)
-                    if self._peek_op() == "elif":
-                        self.pos += 1
-                        cond_state = after_cond.copy()
-                        continue
-                    if self._peek_op() == "else":
-                        self.pos += 1
-                        saw_else = True
-                        reason, else_out = self.eval_list(
-                            after_cond.copy(), stop_ops=frozenset({"fi"})
-                        )
-                        if reason is not None:
-                            return reason, state
-                        if else_out is not None:
-                            branch_exits.append(else_out)
-                        break
-                    if not saw_else:
-                        branch_exits.append(after_cond)
-                    break
-                if not saw_else and not branch_exits and cond_state is not None:
-                    # Incomplete/truncated `if` (e.g. `eval 'if'`): preserve fallthrough.
-                    branch_exits.append(cond_state)
+                if_body_start = self.pos
+                if_body_end = if_body_start
+                saved_stdin = self.inherited_stdin
+                all_branch_exits: list[_GuardEnvState] = []
+                try:
+                    for cs in c_stdin_choices:
+                        self.pos = if_body_start
+                        self.inherited_stdin = cs
+                        cond_state: _GuardEnvState | None = entry.copy()
+                        branch_exits: list[_GuardEnvState] = []
+                        saw_else = False
+                        while self.pos < len(self.items) and cond_state is not None:
+                            reason, after_cond = self.eval_list(
+                                cond_state, stop_ops=frozenset({"then", "fi"})
+                            )
+                            if reason is not None:
+                                return reason, state
+                            if after_cond is None:
+                                self._skip_to_stop(frozenset({"fi"}))
+                                saw_else = True
+                                break
+                            if self._peek_op() == "then":
+                                self.pos += 1
+                                reason, branch_out = self.eval_list(
+                                    after_cond.copy(),
+                                    stop_ops=frozenset({"elif", "else", "fi"}),
+                                )
+                                if reason is not None:
+                                    return reason, state
+                                if branch_out is not None:
+                                    branch_exits.append(branch_out)
+                            if self._peek_op() == "elif":
+                                self.pos += 1
+                                cond_state = after_cond.copy()
+                                continue
+                            if self._peek_op() == "else":
+                                self.pos += 1
+                                saw_else = True
+                                reason, else_out = self.eval_list(
+                                    after_cond.copy(), stop_ops=frozenset({"fi"})
+                                )
+                                if reason is not None:
+                                    return reason, state
+                                if else_out is not None:
+                                    branch_exits.append(else_out)
+                                break
+                            if not saw_else:
+                                branch_exits.append(after_cond)
+                            break
+                        if not saw_else and not branch_exits and cond_state is not None:
+                            branch_exits.append(cond_state)
+                        if_body_end = self.pos
+                        all_branch_exits.extend(branch_exits)
+                finally:
+                    self.inherited_stdin = saved_stdin
+                self.pos = if_body_end
                 if self._peek_op() == "fi":
                     self.pos += 1
-                out: _GuardEnvState | None = None
-                for b in branch_exits:
+                self._skip_trailing_redirs()
+                out = None
+                for b in all_branch_exits:
                     out = b if out is None else out.join(b)
-                redir_reason = self._consume_trailing_redirs(entry)
-                return redir_reason, out
+                if c_fallible:
+                    out = entry.join(out) if out is not None else entry.copy()
+                return None, out
 
             if op in {"while", "until"}:
                 self.pos += 1
-                entry = state.copy()
                 cond_start = self.pos
-                reason, after_cond = self.eval_list(
-                    entry.copy(), stop_ops=frozenset({"do", "done"})
-                )
-                if reason is not None:
-                    return reason, state
-                if after_cond is None:
-                    self._skip_to_stop(frozenset({"done"}))
-                    if self._peek_op() == "done":
-                        self.pos += 1
-                    redir_reason = self._consume_trailing_redirs(entry)
-                    return redir_reason, None
-                loop_state = after_cond.copy()
-                loop_exits: list[_GuardEnvState] = [after_cond.copy()]
-                if self._peek_op() == "do":
-                    self.pos += 1
-                    body_start = self.pos
-                    loop_end = body_start
-                    self.loop_depth += 1
-                    converged = False
-                    try:
-                        for _ in range(16):
-                            self.budget.step()
-                            self.pos = body_start
-                            brk_mark = len(self.break_events)
-                            cnt_mark = len(self.continue_events)
-                            reason, body_out = self.eval_list(
-                                loop_state.copy(), stop_ops=frozenset({"done"})
-                            )
-                            if reason is not None:
-                                return reason, state
-                            loop_end = self.pos
-                            new_brks = self.break_events[brk_mark:]
-                            del self.break_events[brk_mark:]
-                            new_cnts = self.continue_events[cnt_mark:]
-                            del self.continue_events[cnt_mark:]
-                            iter_next: _GuardEnvState | None = body_out
-                            for lvl, st in new_brks:
-                                if lvl <= 1:
-                                    loop_exits.append(st)
-                                else:
-                                    self.break_events.append((lvl - 1, st))
-                            for lvl, st in new_cnts:
-                                if lvl <= 1:
-                                    iter_next = _join_opt(iter_next, st)
-                                else:
-                                    self.continue_events.append((lvl - 1, st))
-                            if iter_next is None:
-                                converged = True
-                                break
-                            after_body = loop_state.join(iter_next)
-                            self.pos = cond_start
-                            reason, cond_out = self.eval_list(
-                                after_body.copy(), stop_ops=frozenset({"do", "done"})
-                            )
-                            if reason is not None:
-                                return reason, state
-                            next_state = (
-                                after_body.join(cond_out) if cond_out is not None else after_body
-                            )
-                            loop_exits.append(next_state)
-                            if next_state == loop_state:
-                                converged = True
-                                break
-                            loop_state = next_state
-                    finally:
-                        self.loop_depth -= 1
-                    if not converged:
-                        raise _GuardLimitExceeded()
-                    self.pos = loop_end
+                loop_final_end = cond_start
+                saved_stdin = self.inherited_stdin
+                all_loop_exits: list[_GuardEnvState] = []
+                any_fallthrough = False
+                try:
+                    for cs in c_stdin_choices:
+                        self.pos = cond_start
+                        self.inherited_stdin = cs
+                        reason, after_cond = self.eval_list(
+                            entry.copy(), stop_ops=frozenset({"do", "done"})
+                        )
+                        if reason is not None:
+                            return reason, state
+                        if after_cond is None:
+                            self._skip_to_stop(frozenset({"done"}))
+                            loop_final_end = self.pos
+                            continue
+                        any_fallthrough = True
+                        loop_state = after_cond.copy()
+                        loop_exits: list[_GuardEnvState] = [after_cond.copy()]
+                        if self._peek_op() == "do":
+                            self.pos += 1
+                            body_start = self.pos
+                            loop_end = body_start
+                            self.loop_depth += 1
+                            converged = False
+                            try:
+                                for _ in range(16):
+                                    self.budget.step()
+                                    self.pos = body_start
+                                    brk_mark = len(self.break_events)
+                                    cnt_mark = len(self.continue_events)
+                                    reason, body_out = self.eval_list(
+                                        loop_state.copy(), stop_ops=frozenset({"done"})
+                                    )
+                                    if reason is not None:
+                                        return reason, state
+                                    loop_end = self.pos
+                                    new_brks = self.break_events[brk_mark:]
+                                    del self.break_events[brk_mark:]
+                                    new_cnts = self.continue_events[cnt_mark:]
+                                    del self.continue_events[cnt_mark:]
+                                    iter_next: _GuardEnvState | None = body_out
+                                    for lvl, st in new_brks:
+                                        if lvl <= 1:
+                                            loop_exits.append(st)
+                                        else:
+                                            self.break_events.append((lvl - 1, st))
+                                    for lvl, st in new_cnts:
+                                        if lvl <= 1:
+                                            iter_next = _join_opt(iter_next, st)
+                                        else:
+                                            self.continue_events.append((lvl - 1, st))
+                                    if iter_next is None:
+                                        converged = True
+                                        break
+                                    after_body = loop_state.join(iter_next)
+                                    self.pos = cond_start
+                                    reason, cond_out = self.eval_list(
+                                        after_body.copy(), stop_ops=frozenset({"do", "done"})
+                                    )
+                                    if reason is not None:
+                                        return reason, state
+                                    next_state = (
+                                        after_body.join(cond_out)
+                                        if cond_out is not None
+                                        else after_body
+                                    )
+                                    loop_exits.append(next_state)
+                                    if next_state == loop_state:
+                                        converged = True
+                                        break
+                                    loop_state = next_state
+                            finally:
+                                self.loop_depth -= 1
+                            if not converged:
+                                raise _GuardLimitExceeded()
+                            loop_final_end = loop_end
+                        else:
+                            loop_final_end = self.pos
+                        all_loop_exits.extend(loop_exits)
+                finally:
+                    self.inherited_stdin = saved_stdin
+                self.pos = loop_final_end
                 if self._peek_op() == "done":
                     self.pos += 1
-                final_out = loop_exits[0]
-                for ex in loop_exits[1:]:
+                self._skip_trailing_redirs()
+                if not any_fallthrough:
+                    return None, (entry.copy() if c_fallible else None)
+                final_out = all_loop_exits[0]
+                for ex in all_loop_exits[1:]:
                     final_out = final_out.join(ex)
-                redir_reason = self._consume_trailing_redirs(entry)
-                return redir_reason, final_out
+                if c_fallible:
+                    final_out = entry.join(final_out)
+                return None, final_out
 
             if op == "for":
                 self.pos += 1
-                entry = state.copy()
                 hdr_tokens: list[Token] = []
+                hdr_arith_exprs: list[str] = []
                 while self.pos < len(self.items) and self._peek_op() not in {"do", "done"}:
                     hdr = self.items[self.pos]
                     self.pos += 1
@@ -5144,7 +5967,11 @@ class _GuardFlowEvaluator:
                         if reason is not None:
                             return reason, state
                         if hdr.arith_exprs:
+                            hdr_arith_exprs.extend(hdr.arith_exprs)
                             _apply_arith_side_effects(hdr.arith_exprs, entry)
+                        p_assigns = _extract_param_assigns_from_tokens(list(hdr.tokens))
+                        if p_assigns:
+                            _apply_param_assign_side_effects(p_assigns, entry)
                         hdr_tokens.extend(t for t in hdr.tokens if not t.is_redir)
                 loop_var = hdr_tokens[0].text if hdr_tokens else ""
                 has_in = len(hdr_tokens) >= 2 and hdr_tokens[1].text == "in"
@@ -5157,32 +5984,35 @@ class _GuardFlowEvaluator:
                 )
 
                 def apply_for_var(base_state: _GuardEnvState) -> _GuardEnvState:
+                    s_base = base_state.copy()
+                    if hdr_arith_exprs:
+                        _apply_arith_side_effects(tuple(hdr_arith_exprs), s_base)
                     if not loop_var or not SHELL_IDENT_RE.fullmatch(loop_var):
-                        return base_state.copy()
+                        return s_base
                     if not has_in:
                         non_empty_args = [
                             arg
-                            for pargs in base_state.positional_arg_sets
+                            for pargs in s_base.positional_arg_sets
                             for arg in pargs
                         ]
                         if non_empty_args:
                             acc: _GuardEnvState | None = None
                             for arg in non_empty_args:
-                                s = base_state.copy()
+                                s = s_base.copy()
                                 _apply_var_assignment(s, loop_var, arg)
                                 acc = s if acc is None else acc.join(s)
-                            return acc if acc is not None else base_state.copy()
-                        s = base_state.copy()
+                            return acc if acc is not None else s_base
+                        s = s_base.copy()
                         _apply_var_assignment(s, loop_var, "1", value_unknown=True)
                         return s
                     if not word_tokens:
-                        return base_state.copy()
+                        return s_base
                     acc_in: _GuardEnvState | None = None
                     for wt_variant in _expand_token_variants(
-                        word_tokens, base_state, self.budget, depth=self.depth
+                        word_tokens, s_base, self.budget, depth=self.depth
                     ):
                         for wt in wt_variant:
-                            s = base_state.copy()
+                            s = s_base.copy()
                             _apply_var_assignment(
                                 s,
                                 loop_var,
@@ -5190,7 +6020,7 @@ class _GuardFlowEvaluator:
                                 value_unknown=_token_value_is_unknown(wt, wt.text),
                             )
                             acc_in = s if acc_in is None else acc_in.join(s)
-                    return acc_in if acc_in is not None else base_state.copy()
+                    return acc_in if acc_in is not None else s_base
 
                 out = entry.copy()
                 if self._peek_op() == "do":
@@ -5202,101 +6032,147 @@ class _GuardFlowEvaluator:
                         self._skip_to_stop(frozenset({"done"}))
                         body_end = self.pos
                     else:
-                        loop_state = apply_for_var(entry)
-                        loop_exits_for: list[_GuardEnvState] = [entry.copy()]
-                        self.loop_depth += 1
-                        converged_for = False
+                        saved_stdin = self.inherited_stdin
+                        all_for_exits: list[_GuardEnvState] = [entry.copy()]
                         try:
-                            for _ in range(16):
-                                self.budget.step()
-                                self.pos = body_start
-                                brk_mark = len(self.break_events)
-                                cnt_mark = len(self.continue_events)
-                                reason, body_out = self.eval_list(
-                                    loop_state.copy(), stop_ops=frozenset({"done"})
-                                )
-                                if reason is not None:
-                                    return reason, state
-                                body_end = self.pos
-                                new_brks = self.break_events[brk_mark:]
-                                del self.break_events[brk_mark:]
-                                new_cnts = self.continue_events[cnt_mark:]
-                                del self.continue_events[cnt_mark:]
-                                iter_next = body_out
-                                for lvl, st in new_brks:
-                                    if lvl <= 1:
-                                        loop_exits_for.append(st)
-                                    else:
-                                        self.break_events.append((lvl - 1, st))
-                                for lvl, st in new_cnts:
-                                    if lvl <= 1:
-                                        iter_next = _join_opt(iter_next, st)
-                                    else:
-                                        self.continue_events.append((lvl - 1, st))
-                                if iter_next is None:
-                                    converged_for = True
-                                    break
-                                loop_exits_for.append(iter_next)
-                                next_iter = apply_for_var(iter_next)
-                                next_state = loop_state.join(iter_next).join(next_iter)
-                                if next_state == loop_state:
-                                    converged_for = True
-                                    break
-                                loop_state = next_state
+                            for cs in c_stdin_choices:
+                                self.inherited_stdin = cs
+                                loop_state = apply_for_var(entry)
+                                loop_exits_for: list[_GuardEnvState] = [entry.copy()]
+                                self.loop_depth += 1
+                                converged_for = False
+                                try:
+                                    for _ in range(16):
+                                        self.budget.step()
+                                        self.pos = body_start
+                                        brk_mark = len(self.break_events)
+                                        cnt_mark = len(self.continue_events)
+                                        reason, body_out = self.eval_list(
+                                            loop_state.copy(), stop_ops=frozenset({"done"})
+                                        )
+                                        if reason is not None:
+                                            return reason, state
+                                        body_end = self.pos
+                                        new_brks = self.break_events[brk_mark:]
+                                        del self.break_events[brk_mark:]
+                                        new_cnts = self.continue_events[cnt_mark:]
+                                        del self.continue_events[cnt_mark:]
+                                        iter_next = body_out
+                                        for lvl, st in new_brks:
+                                            if lvl <= 1:
+                                                loop_exits_for.append(st)
+                                            else:
+                                                self.break_events.append((lvl - 1, st))
+                                        for lvl, st in new_cnts:
+                                            if lvl <= 1:
+                                                iter_next = _join_opt(iter_next, st)
+                                            else:
+                                                self.continue_events.append((lvl - 1, st))
+                                        if iter_next is None:
+                                            converged_for = True
+                                            break
+                                        loop_exits_for.append(iter_next)
+                                        next_iter = apply_for_var(iter_next)
+                                        next_state = loop_state.join(iter_next).join(next_iter)
+                                        if next_state == loop_state:
+                                            converged_for = True
+                                            break
+                                        loop_state = next_state
+                                finally:
+                                    self.loop_depth -= 1
+                                if not converged_for:
+                                    raise _GuardLimitExceeded()
+                                all_for_exits.extend(loop_exits_for)
                         finally:
-                            self.loop_depth -= 1
-                        if not converged_for:
-                            raise _GuardLimitExceeded()
-                        out = loop_exits_for[0]
-                        for ex in loop_exits_for[1:]:
+                            self.inherited_stdin = saved_stdin
+                        out = all_for_exits[0]
+                        for ex in all_for_exits[1:]:
                             out = out.join(ex)
                     self.pos = body_end
                 if self._peek_op() == "done":
                     self.pos += 1
-                redir_reason = self._consume_trailing_redirs(entry)
-                return redir_reason, out
+                self._skip_trailing_redirs()
+                if c_fallible:
+                    out = entry.join(out)
+                return None, out
 
             if op == "case":
                 self.pos += 1
-                entry = state.copy()
+                case_start = self.pos
+                case_end = case_start
+                saved_stdin = self.inherited_stdin
                 out = entry.copy()
-                arm_in = entry.copy()
-                if self.pos < len(self.items) and isinstance(self.items[self.pos], ShellSegment):
-                    hdr_seg = self.items[self.pos]
-                    self.pos += 1
-                    reason = self._eval_subs(hdr_seg.substitutions, entry)
-                    if reason is not None:
-                        return reason, state
-                while self.pos < len(self.items) and self._peek_op() != "esac":
-                    while self.pos < len(self.items) and self._peek_op() not in {")", "esac"}:
-                        pat = self.items[self.pos]
-                        self.pos += 1
-                        if isinstance(pat, ShellSegment):
-                            reason = self._eval_subs(pat.substitutions, arm_in)
+                try:
+                    for cs in c_stdin_choices:
+                        self.pos = case_start
+                        self.inherited_stdin = cs
+                        arm_in = entry.copy()
+                        if self.pos < len(self.items) and isinstance(
+                            self.items[self.pos], ShellSegment
+                        ):
+                            hdr_seg = self.items[self.pos]
+                            self.pos += 1
+                            reason = self._eval_subs(hdr_seg.substitutions, arm_in)
                             if reason is not None:
                                 return reason, state
-                    if self._peek_op() == ")":
-                        self.pos += 1
-                        reason, arm_out = self.eval_list(
-                            arm_in.copy(), stop_ops=frozenset({";;", ";&", ";;&", "esac"})
-                        )
-                        if reason is not None:
-                            return reason, state
-                        if arm_out is not None:
-                            out = out.join(arm_out)
-                        term = self._peek_op()
-                        if term == ";;":
-                            self.pos += 1
-                            arm_in = entry.copy()
-                        elif term in {";&", ";;&"}:
-                            self.pos += 1
-                            arm_in = arm_in.join(arm_out) if arm_out is not None else entry.copy()
-                    else:
-                        break
+                            if hdr_seg.arith_exprs:
+                                _apply_arith_side_effects(hdr_seg.arith_exprs, arm_in)
+                            p_assigns = _extract_param_assigns_from_tokens(list(hdr_seg.tokens))
+                            if p_assigns:
+                                _apply_param_assign_side_effects(p_assigns, arm_in)
+                        case_entry = arm_in.copy()
+                        out = out.join(case_entry)
+                        while self.pos < len(self.items) and self._peek_op() != "esac":
+                            while self.pos < len(self.items) and self._peek_op() not in {
+                                ")",
+                                "esac",
+                            }:
+                                pat = self.items[self.pos]
+                                self.pos += 1
+                                if isinstance(pat, ShellSegment):
+                                    reason = self._eval_subs(pat.substitutions, arm_in)
+                                    if reason is not None:
+                                        return reason, state
+                                    if pat.arith_exprs:
+                                        _apply_arith_side_effects(pat.arith_exprs, arm_in)
+                                    p_assigns = _extract_param_assigns_from_tokens(
+                                        list(pat.tokens)
+                                    )
+                                    if p_assigns:
+                                        _apply_param_assign_side_effects(p_assigns, arm_in)
+                            if self._peek_op() == ")":
+                                self.pos += 1
+                                reason, arm_out = self.eval_list(
+                                    arm_in.copy(),
+                                    stop_ops=frozenset({";;", ";&", ";;&", "esac"}),
+                                )
+                                if reason is not None:
+                                    return reason, state
+                                if arm_out is not None:
+                                    out = out.join(arm_out)
+                                term = self._peek_op()
+                                if term == ";;":
+                                    self.pos += 1
+                                    arm_in = case_entry.copy()
+                                elif term in {";&", ";;&"}:
+                                    self.pos += 1
+                                    arm_in = (
+                                        arm_in.join(arm_out)
+                                        if arm_out is not None
+                                        else case_entry.copy()
+                                    )
+                            else:
+                                break
+                        case_end = self.pos
+                finally:
+                    self.inherited_stdin = saved_stdin
+                self.pos = case_end
                 if self._peek_op() == "esac":
                     self.pos += 1
-                redir_reason = self._consume_trailing_redirs(entry)
-                return redir_reason, out
+                self._skip_trailing_redirs()
+                if c_fallible:
+                    out = entry.join(out)
+                return None, out
 
             # Unexpected/unmatched operator in command position: do not stall.
             return None, state
@@ -5353,6 +6229,7 @@ class _GuardFlowEvaluator:
             )
             redir_subs: list[str] = []
             redir_ariths: list[str] = []
+            redir_param_assigns: list[tuple[str, str, bool]] = []
             k = 0
             while k < len(seg.tokens):
                 raw_tok = seg.tokens[k]
@@ -5360,6 +6237,9 @@ class _GuardFlowEvaluator:
                     if k + 1 < len(seg.tokens):
                         redir_subs.extend(seg.tokens[k + 1].substitutions)
                         redir_ariths.extend(seg.tokens[k + 1].arith_exprs)
+                        redir_param_assigns.extend(
+                            _extract_param_assigns_from_tokens([seg.tokens[k + 1]])
+                        )
                     k += 2
                     continue
                 reason = self._eval_subs(raw_tok.substitutions, state)
@@ -5367,6 +6247,9 @@ class _GuardFlowEvaluator:
                     return reason, state
                 if raw_tok.arith_exprs:
                     _apply_arith_side_effects(raw_tok.arith_exprs, state)
+                tok_p_assigns = _extract_param_assigns_from_tokens([raw_tok])
+                if tok_p_assigns:
+                    _apply_param_assign_side_effects(tok_p_assigns, state)
                 exp_variants = _expand_token_variants(
                     [raw_tok], state, self.budget, depth=self.depth
                 )
@@ -5404,12 +6287,20 @@ class _GuardFlowEvaluator:
                     if merged_assign is not None:
                         state.copy_from(merged_assign)
                 k += 1
+            for h_idx, h_body in enumerate(seg.heredoc_bodies):
+                h_quoted = (
+                    seg.heredoc_quoted[h_idx] if h_idx < len(seg.heredoc_quoted) else True
+                )
+                if not h_quoted and "${" in h_body:
+                    redir_param_assigns.extend(_extract_param_assigns_from_text(h_body))
             all_redir_subs = tuple(redir_subs) + seg.heredoc_substitutions
             reason = self._eval_subs(all_redir_subs, state)
             if reason is not None:
                 return reason, state
             if redir_ariths:
                 _apply_arith_side_effects(tuple(redir_ariths), state)
+            if redir_param_assigns:
+                _apply_param_assign_side_effects(redir_param_assigns, state)
             if pre_assign_state is not None:
                 state.copy_from(pre_assign_state.join(state))
             return None, state
@@ -5420,6 +6311,7 @@ class _GuardFlowEvaluator:
         prefix_entries: list[tuple[int, Token]] = []
         other_subs: list[str] = []
         other_ariths: list[str] = []
+        other_param_assigns: list[tuple[str, str, bool]] = []
         k = 0
         in_prefix = True
         while k < len(seg.tokens):
@@ -5428,6 +6320,9 @@ class _GuardFlowEvaluator:
                 if k + 1 < len(seg.tokens):
                     other_subs.extend(seg.tokens[k + 1].substitutions)
                     other_ariths.extend(seg.tokens[k + 1].arith_exprs)
+                    other_param_assigns.extend(
+                        _extract_param_assigns_from_tokens([seg.tokens[k + 1]])
+                    )
                 k += 2
                 continue
             if in_prefix and tok.assign_prefix_unquoted:
@@ -5437,7 +6332,12 @@ class _GuardFlowEvaluator:
             in_prefix = False
             other_subs.extend(tok.substitutions)
             other_ariths.extend(tok.arith_exprs)
+            other_param_assigns.extend(_extract_param_assigns_from_tokens([tok]))
             k += 1
+        for h_idx, h_body in enumerate(seg.heredoc_bodies):
+            h_quoted = seg.heredoc_quoted[h_idx] if h_idx < len(seg.heredoc_quoted) else True
+            if not h_quoted and "${" in h_body:
+                other_param_assigns.extend(_extract_param_assigns_from_text(h_body))
         other_subs.extend(seg.heredoc_substitutions)
 
         reason = self._eval_subs(tuple(other_subs), state)
@@ -5445,6 +6345,8 @@ class _GuardFlowEvaluator:
             return reason, state
         if other_ariths:
             _apply_arith_side_effects(tuple(other_ariths), state)
+        if other_param_assigns:
+            _apply_param_assign_side_effects(other_param_assigns, state)
 
         pre_expanded_prefix: dict[int, list[Token]] | None = None
         if prefix_entries:
@@ -5457,6 +6359,10 @@ class _GuardFlowEvaluator:
                 if ptok.arith_exprs:
                     _apply_arith_side_effects(ptok.arith_exprs, prefix_env)
                     _apply_arith_side_effects(ptok.arith_exprs, state)
+                p_tok_assigns = _extract_param_assigns_from_tokens([ptok])
+                if p_tok_assigns:
+                    _apply_param_assign_side_effects(p_tok_assigns, prefix_env)
+                    _apply_param_assign_side_effects(p_tok_assigns, state)
                 exp_p = _expand_token_variants(
                     [ptok], prefix_env, self.budget, depth=self.depth
                 )
@@ -5526,6 +6432,7 @@ def _eval_command_string(
     call_stack: frozenset[tuple[str, Any]] = frozenset(),
     allow_local_decl: bool = False,
     budget: _GuardBudget | None = None,
+    inherited_stdin: str | None = None,
 ) -> str | None:
     if not command or not command.strip():
         return None
@@ -5540,6 +6447,7 @@ def _eval_command_string(
         allow_return=False,
         loop_depth=0,
         budget=active_budget,
+        inherited_stdin=inherited_stdin,
     )
     reason, _ = evaluator.eval_list(initial_state)
     return reason
@@ -5555,6 +6463,7 @@ def guard_block_reason(
     arg0: str | None = None,
     inherited_var_values: dict[str, frozenset[str | None]] | None = None,
     budget: _GuardBudget | None = None,
+    inherited_stdin: str | None = None,
 ) -> str | None:
     if not command or not command.strip():
         return None
@@ -5575,7 +6484,13 @@ def guard_block_reason(
             arg0=arg0,
             var_values=var_vals,
         )
-        return _eval_command_string(command, state, depth=depth, budget=active_budget)
+        return _eval_command_string(
+            command,
+            state,
+            depth=depth,
+            budget=active_budget,
+            inherited_stdin=inherited_stdin,
+        )
     except (RecursionError, _GuardLimitExceeded):
         return BD_GUARD_LIMIT_BLOCK_MESSAGE
 

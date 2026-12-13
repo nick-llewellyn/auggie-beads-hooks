@@ -3,7 +3,7 @@
 
 Subcommands:
   prime  (SessionStart)      Optional short-timeout pull + `bd prime` context injection
-  guard  (PreToolUse)        Block interactive `bd edit` calls that hang agents
+  guard  (PreToolUse)        Block interactive `bd edit` and unconsented schema migrations
   sync   (Stop / SessionEnd) State-based Dolt commit + optional push under fcntl.flock
 """
 
@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import fnmatch
 import json
 import os
 import re
@@ -24,7 +25,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
-from shell_tokens import Token, split_shell_segments
+from shell_tokens import (
+    ShellOp,
+    ShellSegment,
+    Token,
+    tokenize_shell_units,
+)
 
 HOOK_LOCK_NAME = ".beads-hook.lock"
 
@@ -52,8 +58,10 @@ BD_VALUE_FLAGS = {
     "--database",
     "--actor",
     "--dolt-auto-commit",
+    "--format",
     "--mem-profile",
 }
+BD_SHORT_VALUE_FLAGS = frozenset({"C"})
 BD_BOOL_FLAGS = {
     "-q",
     "--quiet",
@@ -69,20 +77,91 @@ BD_BOOL_FLAGS = {
 }
 
 WRAPPER_VALUE_FLAGS: dict[str, set[str]] = {
-    "env": {"-u", "-C", "-S"},
+    "doas": {"-C", "-a", "-u"},
     "exec": {"-a"},
-    "nice": {"-n"},
-    "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U"},
+    "nice": {"-n", "--adjustment"},
+    "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+    "sudo": {
+        "-u",
+        "-g",
+        "-C",
+        "-D",
+        "-R",
+        "-a",
+        "-c",
+        "-h",
+        "-p",
+        "-r",
+        "-t",
+        "-T",
+        "-U",
+        "--chdir",
+        "--chroot",
+        "--close-from",
+        "--command-timeout",
+        "--group",
+        "--host",
+        "--login-class",
+        "--other-user",
+        "--prompt",
+        "--role",
+        "--type",
+        "--user",
+    },
+    "time": {"-f", "--format", "-o", "--output"},
+    "timeout": {"-k", "--kill-after", "-s", "--signal"},
 }
-WRAPPER_COMMANDS = {"env", "command", "exec", "nohup", "time", "nice", "sudo"}
-SHELL_COMMANDS = {"sh", "bash", "zsh", "dash"}
-CONTROL_KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "{", "!", "coproc"}
+DOAS_SHORT_VAL_FLAGS = frozenset({"C", "a", "u"})
+EXEC_SHORT_VAL_FLAGS = frozenset({"a"})
+STDBUF_SHORT_VAL_FLAGS = frozenset({"i", "o", "e"})
+TIME_SHORT_VAL_FLAGS = frozenset({"f", "o"})
+SUDO_SHORT_VAL_FLAGS = frozenset(
+    {"C", "D", "R", "T", "U", "a", "c", "g", "h", "p", "r", "t", "u"}
+)
+XARGS_SHORT_VAL_FLAGS = frozenset({"a", "d", "E", "I", "J", "L", "n", "P", "R", "S", "s"})
+XARGS_LONG_VAL_FLAGS = frozenset(
+    {"--arg-file", "--delimiter", "--eof", "--max-args", "--max-chars", "--max-procs"}
+)
+READ_SHORT_VAL_FLAGS = frozenset({"N", "a", "d", "i", "n", "p", "t", "u"})
 
-ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
+WRAPPER_COMMANDS = frozenset(
+    {"builtin", "command", "doas", "env", "exec", "nice", "nohup", "stdbuf", "sudo", "time", "timeout"}
+)
+SHELL_COMMANDS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+CONTROL_KEYWORDS = frozenset(
+    {"if", "then", "elif", "else", "while", "until", "do", "{", "!", "coproc"}
+)
+MIGRATE_CONSENT_ENV_VARS = frozenset({"BD_ALLOW_MIGRATE", "BD_ALLOW_REMOTE_MIGRATE"})
+
+SHELL_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$", re.DOTALL)
+ARITH_MIGRATE_ASSIGN_RE = re.compile(
+    r"\b(?:BD_ALLOW_MIGRATE|BD_ALLOW_REMOTE_MIGRATE)\s*(?:\[[^\]]*\])?\s*"
+    r"(?:<<=|>>=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|=(?!=)|\+\+|--)"
+    r"|(?:\+\+|--)\s*(?:BD_ALLOW_MIGRATE|BD_ALLOW_REMOTE_MIGRATE)\b"
+)
+PARAM_MIGRATE_ASSIGN_RE = re.compile(
+    r"\$\{(?:BD_ALLOW_MIGRATE|BD_ALLOW_REMOTE_MIGRATE):?=([^}]+)\}"
+)
+
+MAX_GUARD_DEPTH = 6
+MAX_GUARD_PARENS = 64
 
 BD_EDIT_BLOCK_MESSAGE = (
     "beads: 'bd edit' opens an interactive $EDITOR and hangs agent sessions. "
     "Use non-interactive 'bd update <id> --title/--description/--notes/--design/--acceptance' instead."
+)
+
+BD_MIGRATE_BLOCK_MESSAGE = (
+    "beads: schema migrations ('bd migrate schema', 'bd migrate --force', "
+    "'BD_ALLOW_MIGRATE', 'BD_ALLOW_REMOTE_MIGRATE') are one-way and require "
+    "explicit operator consent. Stop and ask the user to back up the store "
+    "and run the migration manually."
+)
+
+BD_GUARD_LIMIT_BLOCK_MESSAGE = (
+    "beads: command nesting exceeded guard analysis limits and could not be verified safe "
+    "against 'bd edit' or unconsented schema migrations. Simplify the command or ask the "
+    "operator to run it manually."
 )
 
 
@@ -730,137 +809,942 @@ def cmd_prime(agent: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Subcommand: guard (PreToolUse — block interactive `bd edit`)
+# Subcommand: guard (PreToolUse — block `bd edit` and unconsented migrations)
+#
+# Guardrail scope: prevents coding agents from accidentally or autonomously
+# running interactive `bd edit` or one-way schema migrations (`bd migrate
+# schema`, `bd migrate --force`, `BD_ALLOW_MIGRATE`, `BD_ALLOW_REMOTE_MIGRATE`).
+# Fails closed on non-clearing assignments/exports of consent variables,
+# dynamic/glob/brace `bd` subcommands or `bd migrate` arguments, and excessive
+# nesting depth. Deliberately does NOT emulate a full Bash runtime (e.g.
+# variable/function/stdout/IFS evaluation or hostile encoding obfuscation).
 # ---------------------------------------------------------------------------
 
 
-def _segment_invokes_bd_edit(tokens: list[Token], depth: int = 0) -> bool:
-    """Return True if a single shell command segment invokes interactive `bd edit`."""
-    idx = 0
-    n = len(tokens)
+def _token_parts(tok: Token) -> tuple[tuple[str, str], ...]:
+    if tok.parts:
+        return tok.parts
+    return ((tok.text, "s" if tok.quoted else "u"),)
 
-    # Strip leading shell control keywords, redirections, env assignments, and wrappers.
+
+def _token_has_dynamic_expansion(tok: Token) -> bool:
+    """Return True if `tok` contains an unescaped parameter/command expansion."""
+    for chunk, mode in _token_parts(tok):
+        if mode not in {"u", "d"}:
+            continue
+        i = 0
+        n = len(chunk)
+        while i < n:
+            ch = chunk[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "`":
+                return True
+            if ch == "$" and i + 1 < n:
+                nxt = chunk[i + 1]
+                if nxt.isalnum() or nxt in "_@*#?$!{(":
+                    return True
+            i += 1
+    return False
+
+
+def _token_has_unquoted_glob(tok: Token) -> bool:
+    """Return True if `tok` contains an unquoted glob metacharacter (`*`, `?`, `[`)."""
+    for chunk, mode in _token_parts(tok):
+        if mode != "u":
+            continue
+        i = 0
+        n = len(chunk)
+        while i < n:
+            ch = chunk[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch in "*?[":
+                return True
+            i += 1
+    return False
+
+
+def _token_has_unquoted_brace(tok: Token) -> bool:
+    """Return True if `tok` contains an unquoted brace-expansion candidate (`{a,b}` / `{1..3}`)."""
+    buf: list[str] = []
+    for chunk, mode in _token_parts(tok):
+        if mode != "u":
+            continue
+        i = 0
+        n = len(chunk)
+        while i < n:
+            ch = chunk[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and chunk[i + 1] == "{":
+                i += 2
+                continue
+            buf.append(ch)
+            i += 1
+    unquoted = "".join(buf)
+    start = unquoted.find("{")
+    if start < 0:
+        return False
+    end = unquoted.find("}", start + 1)
+    if end < 0:
+        return False
+    inner = unquoted[start + 1 : end]
+    return "," in inner or ".." in inner
+
+
+def _token_is_unresolved(tok: Token) -> bool:
+    return (
+        _token_has_dynamic_expansion(tok)
+        or _token_has_unquoted_glob(tok)
+        or _token_has_unquoted_brace(tok)
+    )
+
+
+def _token_has_migrate_param_assign(tok: Token) -> bool:
+    """Return True if `tok` has an active `${BD_ALLOW_*MIGRATE:=...}` assignment."""
+    # Replace `$` inside single-quoted/escaped (`s`/`a`) chunks with a sentinel so
+    # only genuinely active `$` from `u`/`d` chunks can open `${...}`, while still
+    # matching quoted default values like `${BD_ALLOW_MIGRATE:='1'}`.
+    buf: list[str] = []
+    for chunk, mode in _token_parts(tok):
+        if mode in {"u", "d"}:
+            buf.append(chunk)
+        else:
+            buf.append(chunk.replace("$", "\x00"))
+    return bool(PARAM_MIGRATE_ASSIGN_RE.search("".join(buf)))
+
+
+def _arith_sets_migrate_var(expr: str) -> bool:
+    """Return True if an arithmetic expression assigns a migration consent env var."""
+    return bool(ARITH_MIGRATE_ASSIGN_RE.search(expr) or PARAM_MIGRATE_ASSIGN_RE.search(expr))
+
+
+def _heredoc_has_migrate_assign(body: str) -> bool:
+    """Return True if an unquoted heredoc body has active `${BD_ALLOW_*:=...}` or `$((...))`."""
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "$" and i + 2 < n and body[i + 1 : i + 3] == "((":
+            depth = 2
+            j = i + 3
+            while j < n and depth > 0:
+                if body[j] == "\\":
+                    j += 2
+                    continue
+                if body[j] == "(":
+                    depth += 1
+                elif body[j] == ")":
+                    depth -= 1
+                j += 1
+            expr = body[i + 3 : j - 2] if depth == 0 else body[i + 3 :]
+            if _arith_sets_migrate_var(expr):
+                return True
+            i = j
+            continue
+        if ch == "$" and i + 1 < n and body[i + 1] == "{":
+            if PARAM_MIGRATE_ASSIGN_RE.match(body, i):
+                return True
+        i += 1
+    return False
+
+
+def _substitute_placeholder_token(tok: Token, placeholder: str, dyn_var: str) -> Token:
+    """Replace `placeholder` inside `tok` with `dyn_var`, preserving surrounding literal text."""
+    if placeholder not in tok.text:
+        return tok
+    if tok.text == placeholder:
+        return Token(dyn_var, quoted=False, parts=((dyn_var, "u"),))
+    new_parts: list[tuple[str, str]] = []
+    for chunk, mode in _token_parts(tok):
+        if placeholder in chunk:
+            pieces = chunk.split(placeholder)
+            for idx_p, piece in enumerate(pieces):
+                if piece:
+                    new_parts.append((piece, mode))
+                if idx_p + 1 < len(pieces):
+                    new_parts.append((dyn_var, "u"))
+        elif chunk:
+            new_parts.append((chunk, mode))
+    return Token(tok.text.replace(placeholder, dyn_var), quoted=False, parts=tuple(new_parts))
+
+
+def _assign_sets_migrate_var(tok: Token) -> bool:
+    """Return True if `tok` assigns a non-empty value to a migration consent env var."""
+    m = SHELL_ASSIGN_RE.match(tok.text)
+    if m:
+        name, _op, val = m.group(1), m.group(2), m.group(3)
+        if name in MIGRATE_CONSENT_ENV_VARS:
+            return val != ""
+    if _token_has_unquoted_brace(tok) and "BD_ALLOW_" in tok.text and "=" in tok.text:
+        return True
+    return False
+
+
+def _is_pflag_bool_true(val: str) -> bool:
+    return val.strip().lower() in {"1", "t", "true"}
+
+
+def _is_help_long_flag(text: str) -> bool:
+    if text == "--help":
+        return True
+    if text.startswith("--help="):
+        return _is_pflag_bool_true(text.split("=", 1)[1])
+    return False
+
+
+def _consume_bd_short_cluster(flag_text: str) -> tuple[bool, bool]:
+    """Parse a grouped `bd` short-flag token like `-qC`, `-qC/tmp/repo`, or `-h=false`.
+
+    Returns `(saw_help, takes_separate_value)`. `-h` only counts as help when it
+    appears before any value-taking short flag (`-C`) and is not explicitly false.
+    """
+    chars = flag_text[1:]
+    for i, ch in enumerate(chars):
+        if ch == "h":
+            rest_after = chars[i + 1 :]
+            if rest_after.startswith("="):
+                return _is_pflag_bool_true(rest_after[1:]), False
+            return True, False
+        if ch in BD_SHORT_VALUE_FLAGS:
+            return False, (i + 1 == len(chars))
+        if i + 1 < len(chars) and chars[i + 1] == "=":
+            return False, False
+    return False, False
+
+
+def _has_help_flag(rest: list[Token]) -> bool:
+    """Return True if truthy `-h` or `--help` appears in `rest` (already redir-free) before `--`."""
+    k = 0
+    while k < len(rest):
+        tok = rest[k]
+        if tok.text == "--":
+            return False
+        if _is_help_long_flag(tok.text):
+            return True
+        if tok.text in BD_VALUE_FLAGS:
+            k += 2
+            continue
+        if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+            saw_h, takes_val = _consume_bd_short_cluster(tok.text)
+            if saw_h:
+                return True
+            k += 2 if takes_val else 1
+            continue
+        k += 1
+    return False
+
+
+def _non_redir_tokens(tokens: list[Token]) -> list[Token]:
+    out: list[Token] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i].is_redir:
+            i += 2
+            continue
+        out.append(tokens[i])
+        i += 1
+    return out
+
+
+def _stdin_redirect_scripts(
+    tokens: list[Token], heredoc_bodies: tuple[str, ...]
+) -> list[str]:
+    """Return here-string / heredoc bodies bound to fd 0 unless overridden by `< /dev/null`."""
+    scripts: list[str] = []
+    overridden_devnull = False
+    hd_idx = 0
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok.is_redir:
+            i += 1
+            continue
+        op = tok.text
+        target = tokens[i + 1].text if i + 1 < len(tokens) else ""
+        # Split optional leading fd digits (e.g. `0<<<`, `3<<`).
+        fd_digits = ""
+        j = 0
+        while j < len(op) and op[j].isdigit():
+            fd_digits += op[j]
+            j += 1
+        base_op = op[j:]
+        is_stdin_fd = fd_digits in {"", "0"}
+        if base_op in {"<<", "<<-"}:
+            body = heredoc_bodies[hd_idx] if hd_idx < len(heredoc_bodies) else ""
+            hd_idx += 1
+            if is_stdin_fd:
+                scripts = [body] if body else []
+                overridden_devnull = False
+        elif base_op == "<<<":
+            if is_stdin_fd:
+                scripts = [target] if target else []
+                overridden_devnull = False
+        elif base_op in {"<", "<>"}:
+            if is_stdin_fd:
+                scripts = []
+                overridden_devnull = target == "/dev/null"
+        i += 2
+    return [] if overridden_devnull else scripts
+
+
+def _check_migrate_builtin(cmd: str, args: list[Token]) -> str | None:
+    """Block builtins that assign or export `BD_ALLOW_*MIGRATE` consent variables."""
+    if cmd == "export":
+        unexport = False
+        parsing_opts = True
+        for w in args:
+            if parsing_opts and w.text == "--":
+                parsing_opts = False
+                continue
+            if parsing_opts and w.text.startswith("-") and len(w.text) > 1:
+                if "n" in w.text[1:]:
+                    unexport = True
+                continue
+            parsing_opts = False
+            if _assign_sets_migrate_var(w):
+                return BD_MIGRATE_BLOCK_MESSAGE
+            if not unexport and (
+                w.text in MIGRATE_CONSENT_ENV_VARS
+                or (_token_has_unquoted_brace(w) and "BD_ALLOW_" in w.text)
+            ):
+                return BD_MIGRATE_BLOCK_MESSAGE
+        return None
+
+    if cmd in {"declare", "typeset", "local", "readonly"}:
+        saw_x = False
+        saw_plus_x = False
+        saw_query = False
+        parsing_opts = True
+        for w in args:
+            if parsing_opts and w.text == "--":
+                parsing_opts = False
+                continue
+            if parsing_opts and (w.text.startswith("-") or w.text.startswith("+")) and len(w.text) > 1:
+                sign = w.text[0]
+                flags = w.text[1:]
+                if sign == "-" and "x" in flags:
+                    saw_x = True
+                if sign == "+" and "x" in flags:
+                    saw_plus_x = True
+                if sign == "-" and any(ch in flags for ch in ("f", "F", "p")):
+                    saw_query = True
+                continue
+            parsing_opts = False
+            if _assign_sets_migrate_var(w):
+                return BD_MIGRATE_BLOCK_MESSAGE
+            if saw_x and not saw_plus_x and not saw_query and (
+                w.text in MIGRATE_CONSENT_ENV_VARS
+                or (_token_has_unquoted_brace(w) and "BD_ALLOW_" in w.text)
+            ):
+                return BD_MIGRATE_BLOCK_MESSAGE
+        return None
+
+    if cmd == "read":
+        j = 0
+        while j < len(args):
+            w = args[j]
+            if w.text == "--":
+                j += 1
+                break
+            if w.text.startswith("-") and len(w.text) > 1:
+                flags = w.text[1:]
+                consumed = 1
+                for fi, ch in enumerate(flags):
+                    if ch in READ_SHORT_VAL_FLAGS:
+                        val = flags[fi + 1 :] if fi + 1 < len(flags) else (args[j + 1].text if j + 1 < len(args) else "")
+                        if fi + 1 >= len(flags) and j + 1 < len(args):
+                            consumed = 2
+                        if ch == "a" and val in MIGRATE_CONSENT_ENV_VARS:
+                            return BD_MIGRATE_BLOCK_MESSAGE
+                        break
+                j += consumed
+                continue
+            break
+        for w in args[j:]:
+            if w.text in MIGRATE_CONSENT_ENV_VARS:
+                return BD_MIGRATE_BLOCK_MESSAGE
+        return None
+
+    if cmd == "printf":
+        j = 0
+        while j < len(args):
+            w = args[j]
+            if w.text == "--":
+                break
+            if w.text == "-v" and j + 1 < len(args):
+                if args[j + 1].text in MIGRATE_CONSENT_ENV_VARS:
+                    return BD_MIGRATE_BLOCK_MESSAGE
+                j += 2
+                continue
+            if w.text.startswith("-v") and len(w.text) > 2:
+                if w.text[2:] in MIGRATE_CONSENT_ENV_VARS:
+                    return BD_MIGRATE_BLOCK_MESSAGE
+                j += 1
+                continue
+            break
+        return None
+
+    if cmd == "let":
+        for w in args:
+            if w.text == "--":
+                continue
+            if ARITH_MIGRATE_ASSIGN_RE.search(w.text):
+                return BD_MIGRATE_BLOCK_MESSAGE
+        return None
+
+    return None
+
+
+def _tokens_guard_reason(
+    tokens: list[Token],
+    heredoc_bodies: tuple[str, ...] = (),
+    depth: int = 0,
+) -> str | None:
+    """Inspect a single shell command segment and return a block message or None."""
+    if depth > MAX_GUARD_DEPTH:
+        return BD_GUARD_LIMIT_BLOCK_MESSAGE
+
+    # Check every token (including redirection targets) for `${BD_ALLOW_*:=...}`.
+    for tok in tokens:
+        if not tok.is_redir and _token_has_migrate_param_assign(tok):
+            return BD_MIGRATE_BLOCK_MESSAGE
+
+    # Strip redirection/target pairs before option/argument parsing so a redirection
+    # between a flag and its value (e.g. `bd -qC >/dev/null . migrate schema`) cannot
+    # be mistaken for the flag's value. Keep raw `tokens` for shell stdin redir checks.
+    words = _non_redir_tokens(tokens)
+    idx = 0
+    n = len(words)
+
+    # Strip leading control keywords, function headers, env assignments, and wrappers.
     while idx < n:
-        tok = tokens[idx]
-        if tok.is_redir:
+        tok = words[idx]
+        if not tok.quoted and tok.text == "function" and idx + 1 < n:
             idx += 2
             continue
         if not tok.quoted and tok.text in CONTROL_KEYWORDS:
             idx += 1
             continue
         if tok.assign_prefix_unquoted:
+            if _assign_sets_migrate_var(tok):
+                return BD_MIGRATE_BLOCK_MESSAGE
             idx += 1
             continue
 
         base = os.path.basename(tok.text)
         if base in WRAPPER_COMMANDS:
+            if base == "command":
+                idx += 1
+                while idx < n:
+                    w = words[idx]
+                    if w.text == "--":
+                        idx += 1
+                        break
+                    if w.text.startswith("-") and len(w.text) > 1:
+                        if any(ch in w.text[1:] for ch in ("v", "V")):
+                            return None
+                        idx += 1
+                        continue
+                    break
+                continue
+
+            if base == "env":
+                idx += 1
+                parsing_opts = True
+                while idx < n:
+                    w = words[idx]
+                    if parsing_opts and w.text == "--":
+                        parsing_opts = False
+                        idx += 1
+                        continue
+                    if SHELL_ASSIGN_RE.match(w.text) or (
+                        _token_has_unquoted_brace(w) and "BD_ALLOW_" in w.text and "=" in w.text
+                    ):
+                        if _assign_sets_migrate_var(w):
+                            return BD_MIGRATE_BLOCK_MESSAGE
+                        idx += 1
+                        continue
+                    if not parsing_opts:
+                        break
+                    if w.text == "-":
+                        idx += 1
+                        continue
+                    if w.text in {"--unset", "--chdir"}:
+                        idx += 2
+                        continue
+                    s_arg: str | None = None
+                    if w.text == "--split-string":
+                        s_arg = words[idx + 1].text if idx + 1 < n else ""
+                        idx += 2
+                    elif w.text.startswith("--split-string="):
+                        s_arg = w.text.split("=", 1)[1]
+                        idx += 1
+                    elif w.text.startswith("--"):
+                        idx += 1
+                        continue
+                    elif w.text.startswith("-") and len(w.text) > 1:
+                        flags = w.text[1:]
+                        consumed = 1
+                        for fi, ch in enumerate(flags):
+                            if ch in {"u", "C", "P", "a", "S"}:
+                                val = (
+                                    flags[fi + 1 :]
+                                    if fi + 1 < len(flags)
+                                    else (words[idx + 1].text if idx + 1 < n else "")
+                                )
+                                if fi + 1 >= len(flags) and idx + 1 < n:
+                                    consumed = 2
+                                if ch == "S":
+                                    s_arg = val
+                                break
+                        idx += consumed
+                        if s_arg is None:
+                            continue
+                    else:
+                        break
+
+                    if s_arg is not None:
+                        if depth + 1 > MAX_GUARD_DEPTH:
+                            return BD_GUARD_LIMIT_BLOCK_MESSAGE
+                        try:
+                            s_items = tokenize_shell_units(s_arg)
+                        except RecursionError:
+                            return BD_GUARD_LIMIT_BLOCK_MESSAGE
+                        s_tokens: list[Token] = []
+                        s_paren = 0
+                        for sit in s_items:
+                            if isinstance(sit, ShellOp):
+                                if sit.op == "(":
+                                    s_paren += 1
+                                    if s_paren > MAX_GUARD_PARENS:
+                                        return BD_GUARD_LIMIT_BLOCK_MESSAGE
+                                elif sit.op == ")":
+                                    s_paren = max(0, s_paren - 1)
+                                continue
+                            if isinstance(sit, ShellSegment):
+                                for expr in sit.arith_exprs:
+                                    if _arith_sets_migrate_var(expr):
+                                        return BD_MIGRATE_BLOCK_MESSAGE
+                                for sub in sit.substitutions:
+                                    if sub.strip():
+                                        reason = guard_block_reason(sub, depth=depth + 1)
+                                        if reason is not None:
+                                            return reason
+                                s_tokens.extend(_non_redir_tokens(list(sit.tokens)))
+                        # Splice expanded `-S` tokens into a single `env` invocation and analyze once.
+                        return _tokens_guard_reason(
+                            [Token("env", quoted=False)] + s_tokens + words[idx:],
+                            depth=depth + 1,
+                        )
+                continue
+
+            if base == "sudo":
+                idx += 1
+                parsing_opts = True
+                while idx < n:
+                    w = words[idx]
+                    if parsing_opts and w.text == "--":
+                        parsing_opts = False
+                        idx += 1
+                        continue
+                    if parsing_opts and w.text == "--help":
+                        return None
+                    if SHELL_ASSIGN_RE.match(w.text):
+                        if _assign_sets_migrate_var(w):
+                            return BD_MIGRATE_BLOCK_MESSAGE
+                        idx += 1
+                        continue
+                    if not parsing_opts:
+                        break
+                    if w.text in WRAPPER_VALUE_FLAGS["sudo"]:
+                        idx += 2
+                        continue
+                    if w.text.startswith("--"):
+                        idx += 1
+                        continue
+                    if w.text.startswith("-") and len(w.text) > 1:
+                        consumed = 1
+                        for fi, ch in enumerate(w.text[1:]):
+                            if ch in SUDO_SHORT_VAL_FLAGS:
+                                if fi + 1 >= len(w.text[1:]):
+                                    consumed = 2
+                                break
+                        idx += consumed
+                        continue
+                    break
+                continue
+
+            if base == "timeout":
+                idx += 1
+                while idx < n:
+                    w = words[idx]
+                    if w.text == "--":
+                        idx += 1
+                        break
+                    if w.text in WRAPPER_VALUE_FLAGS["timeout"]:
+                        idx += 2
+                        continue
+                    if w.text.startswith("-") and len(w.text) > 1:
+                        idx += 1
+                        continue
+                    break
+                if idx < n:
+                    idx += 1
+                continue
+
+            # Generic wrappers: builtin, exec, nohup, time, nice, doas, stdbuf
             val_flags = WRAPPER_VALUE_FLAGS.get(base, set())
+            short_val = {
+                "doas": DOAS_SHORT_VAL_FLAGS,
+                "exec": EXEC_SHORT_VAL_FLAGS,
+                "stdbuf": STDBUF_SHORT_VAL_FLAGS,
+                "time": TIME_SHORT_VAL_FLAGS,
+            }.get(base, frozenset())
             idx += 1
             while idx < n:
-                w = tokens[idx]
-                if w.is_redir:
-                    idx += 2
-                    continue
+                w = words[idx]
                 if w.text == "--":
                     idx += 1
                     break
-                if base == "env" and ENV_ASSIGN_RE.match(w.text):
-                    idx += 1
-                    continue
                 if w.text in val_flags:
                     idx += 2
                     continue
-                if w.text.startswith("-") and len(w.text) > 1:
+                if w.text.startswith("--"):
                     idx += 1
+                    continue
+                if w.text.startswith("-") and len(w.text) > 1:
+                    consumed = 1
+                    if short_val:
+                        for fi, ch in enumerate(w.text[1:]):
+                            if ch in short_val:
+                                if fi + 1 >= len(w.text[1:]):
+                                    consumed = 2
+                                break
+                    idx += consumed
                     continue
                 break
             continue
-
-        if base in SHELL_COMMANDS and depth < 2:
-            # Check for `bash -c "bd edit ..."` (including combined flags like `-lc`)
-            j = idx + 1
-            while j < n:
-                arg = tokens[j]
-                if arg.is_redir:
-                    j += 2
-                    continue
-                if arg.text == "--":
-                    break
-                if arg.text == "-c" or (
-                    arg.text.startswith("-") and not arg.text.startswith("--") and "c" in arg.text[1:]
-                ):
-                    if j + 1 < n:
-                        return contains_interactive_bd_edit(tokens[j + 1].text, depth=depth + 1)
-                    return False
-                if arg.text in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}:
-                    j += 2
-                    continue
-                if arg.text.startswith("-") or arg.text.startswith("+"):
-                    j += 1
-                    continue
-                break
-            return False
 
         break
 
     if idx >= n:
-        return False
+        return None
 
-    if os.path.basename(tokens[idx].text) != "bd":
-        return False
+    cmd_tok = words[idx]
+    cmd = cmd_tok.text
+    base = os.path.basename(cmd)
+    rest_words = words[idx + 1 :]
 
-    # Walk past `bd` global flags (and interspersed redirections) to find the subcommand.
+    # Consent-variable builtins (`export`, `declare`/`typeset`/`local`/`readonly`, `read`, `printf -v`, `let`).
+    if cmd in {"export", "declare", "typeset", "local", "readonly", "read", "printf", "let"}:
+        return _check_migrate_builtin(cmd, rest_words)
+
+    # `eval` concatenates its operands and executes them as a shell command.
+    if cmd == "eval":
+        eval_args = rest_words[1:] if rest_words and rest_words[0].text == "--" else rest_words
+        if eval_args:
+            return guard_block_reason(" ".join(t.text for t in eval_args), depth=depth + 1)
+        return None
+
+    # `xargs`: conservatively treat appended/replaced stdin arguments as dynamic.
+    if base == "xargs":
+        xj = 0
+        replace_str: str | None = None
+        while xj < len(rest_words):
+            w = rest_words[xj]
+            if w.text == "--":
+                xj += 1
+                break
+            if w.text in {"--help", "--version"}:
+                return None
+            if w.text == "--replace":
+                replace_str = "{}"
+                xj += 1
+                continue
+            if w.text.startswith("--replace="):
+                replace_str = w.text.split("=", 1)[1] or "{}"
+                xj += 1
+                continue
+            if w.text == "--max-lines" or w.text.startswith("--max-lines="):
+                xj += 1
+                continue
+            if w.text in XARGS_LONG_VAL_FLAGS:
+                xj += 2
+                continue
+            if w.text.startswith("--"):
+                xj += 1
+                continue
+            if w.text.startswith("-") and len(w.text) > 1:
+                consumed = 1
+                flags = w.text[1:]
+                for fi, ch in enumerate(flags):
+                    if ch == "l":
+                        break
+                    if ch == "i":
+                        replace_str = flags[fi + 1 :] or "{}"
+                        break
+                    if ch in XARGS_SHORT_VAL_FLAGS:
+                        fval = (
+                            flags[fi + 1 :]
+                            if fi + 1 < len(flags)
+                            else (rest_words[xj + 1].text if xj + 1 < len(rest_words) else "")
+                        )
+                        if fi + 1 >= len(flags) and xj + 1 < len(rest_words):
+                            consumed = 2
+                        if ch in {"I", "J"}:
+                            replace_str = fval or "{}"
+                        break
+                xj += consumed
+                continue
+            break
+        launched = rest_words[xj:]
+        if not launched:
+            return None
+        dyn_tok = Token("$xargs_arg", quoted=False, parts=(("$xargs_arg", "u"),))
+        if replace_str is not None:
+            probe = [_substitute_placeholder_token(t, replace_str, "$xargs_arg") for t in launched]
+        else:
+            probe = launched + [dyn_tok, dyn_tok]
+        return _tokens_guard_reason(probe, depth=depth + 1)
+
+    # `find ... -exec / -execdir / -ok / -okdir <cmd> ;|+`
+    if base == "find":
+        fj = 0
+        while fj < len(rest_words):
+            w = rest_words[fj]
+            if w.text in {"-exec", "-execdir", "-ok", "-okdir"}:
+                fj += 1
+                sub: list[Token] = []
+                while fj < len(rest_words):
+                    t = rest_words[fj]
+                    if t.text in {";", "+"}:
+                        fj += 1
+                        break
+                    sub.append(_substitute_placeholder_token(t, "{}", "$find_arg"))
+                    fj += 1
+                if sub:
+                    reason = _tokens_guard_reason(sub, depth=depth + 1)
+                    if reason is not None:
+                        return reason
+                continue
+            fj += 1
+        return None
+
+    # Shell invocations: finish option parsing before reading `-c` script, and only
+    # inspect stdin redirections when the shell reads its program from stdin.
+    if base in SHELL_COMMANDS:
+        saw_c = False
+        saw_s = False
+        j = 0
+        while j < len(rest_words):
+            arg = rest_words[j]
+            if arg.text in {"--", "-"}:
+                j += 1
+                break
+            if arg.text in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}:
+                j += 2
+                continue
+            if arg.text.startswith("--"):
+                j += 1
+                continue
+            if (arg.text.startswith("-") or arg.text.startswith("+")) and len(arg.text) > 1:
+                flags = arg.text[1:]
+                if arg.text.startswith("-"):
+                    if "c" in flags:
+                        saw_c = True
+                    if "s" in flags:
+                        saw_s = True
+                if "o" in flags or "O" in flags:
+                    j += 2
+                    continue
+                j += 1
+                continue
+            break
+        if saw_c:
+            if j < len(rest_words):
+                reason = guard_block_reason(rest_words[j].text, depth=depth + 1)
+                if reason is not None:
+                    return reason
+            return None
+        if saw_s or j >= len(rest_words):
+            for script in _stdin_redirect_scripts(tokens, heredoc_bodies):
+                reason = guard_block_reason(script, depth=depth + 1)
+                if reason is not None:
+                    return reason
+        return None
+
+    # Inspect `bd` (exact basename, glob matching `bd`, or dynamic command with `migrate`).
+    is_known_bd = base == "bd"
+    can_be_bd_glob = (
+        not is_known_bd
+        and _token_has_unquoted_glob(cmd_tok)
+        and fnmatch.fnmatchcase("bd", base)
+    )
+    is_dynamic_cmd = not is_known_bd and _token_has_dynamic_expansion(cmd_tok)
+    if not (is_known_bd or can_be_bd_glob or is_dynamic_cmd):
+        return None
+
+    # Walk past `bd` global flags to find the subcommand (preserving pre-subcommand `--force`).
+    pre_force = False
     idx += 1
     while idx < n:
-        tok = tokens[idx]
-        if tok.is_redir:
-            idx += 2
-            continue
-        if tok.text in {"-h", "--help"}:
-            return False
+        tok = words[idx]
+        if _is_help_long_flag(tok.text):
+            return None
         if tok.text == "--":
             idx += 1
             break
+        if tok.text == "--force":
+            pre_force = True
+            idx += 1
+            continue
+        if tok.text.startswith("--force="):
+            val = tok.text.split("=", 1)[1].strip().lower()
+            if val not in {"false", "0", "f"}:
+                pre_force = True
+            idx += 1
+            continue
         if tok.text in BD_VALUE_FLAGS:
             idx += 2
             continue
-        if tok.text in BD_BOOL_FLAGS:
-            idx += 1
+        if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+            saw_h, takes_val = _consume_bd_short_cluster(tok.text)
+            if saw_h:
+                return None
+            idx += 2 if takes_val else 1
             continue
-        if tok.text.startswith("--") and "=" in tok.text:
-            idx += 1
-            continue
-        if tok.text.startswith("-"):
+        if tok.text in BD_BOOL_FLAGS or tok.text.startswith("-"):
             idx += 1
             continue
         break
 
-    if idx >= n or tokens[idx].text != "edit":
-        return False
+    if idx >= n:
+        return None
 
-    # Allow `bd edit --help` / `bd edit -h`.
-    rest = tokens[idx + 1 :]
-    k = 0
-    while k < len(rest):
-        tok = rest[k]
-        if tok.is_redir:
-            k += 2
+    subcmd_tok = words[idx]
+    subcmd = subcmd_tok.text
+    rest = words[idx + 1 :]
+
+    if (is_known_bd or can_be_bd_glob) and _token_is_unresolved(subcmd_tok):
+        if _has_help_flag(rest):
+            return None
+        return BD_MIGRATE_BLOCK_MESSAGE
+
+    if subcmd == "edit" and (is_known_bd or can_be_bd_glob):
+        if _has_help_flag(rest):
+            return None
+        return BD_EDIT_BLOCK_MESSAGE
+
+    if subcmd == "migrate":
+        saw_help = False
+        saw_force = pre_force
+        saw_unresolved = False
+        after_dd = False
+        first_pos: str | None = None
+        k = 0
+        while k < len(rest):
+            tok = rest[k]
+            if not after_dd and tok.text == "--":
+                after_dd = True
+                k += 1
+                continue
+            if not after_dd:
+                if _is_help_long_flag(tok.text):
+                    saw_help = True
+                    k += 1
+                    continue
+                if tok.text == "--force":
+                    saw_force = True
+                    k += 1
+                    continue
+                if tok.text.startswith("--force="):
+                    val = tok.text.split("=", 1)[1].strip().lower()
+                    if val not in {"false", "0", "f"}:
+                        saw_force = True
+                    k += 1
+                    continue
+                if tok.text in BD_VALUE_FLAGS:
+                    k += 2
+                    continue
+                if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+                    saw_h, takes_val = _consume_bd_short_cluster(tok.text)
+                    if saw_h:
+                        saw_help = True
+                    if _token_is_unresolved(tok):
+                        saw_unresolved = True
+                    k += 2 if takes_val else 1
+                    continue
+                if tok.text.startswith("-"):
+                    if _token_is_unresolved(tok):
+                        saw_unresolved = True
+                    k += 1
+                    continue
+            if _token_is_unresolved(tok):
+                saw_unresolved = True
+            if first_pos is None:
+                first_pos = tok.text
+            k += 1
+        if saw_help:
+            return None
+        if first_pos == "schema" or saw_force or saw_unresolved:
+            return BD_MIGRATE_BLOCK_MESSAGE
+        return None
+
+    return None
+
+
+def guard_block_reason(command: str, depth: int = 0) -> str | None:
+    """Return a denial message if `command` violates the guard policy, else None."""
+    if not command or not command.strip():
+        return None
+    if depth > MAX_GUARD_DEPTH:
+        return BD_GUARD_LIMIT_BLOCK_MESSAGE
+
+    try:
+        items = tokenize_shell_units(command)
+    except RecursionError:
+        return BD_GUARD_LIMIT_BLOCK_MESSAGE
+
+    paren_depth = 0
+    for item in items:
+        if isinstance(item, ShellOp):
+            if item.op == "(":
+                paren_depth += 1
+                if paren_depth > MAX_GUARD_PARENS:
+                    return BD_GUARD_LIMIT_BLOCK_MESSAGE
+            elif item.op == ")":
+                paren_depth = max(0, paren_depth - 1)
             continue
-        if tok.text == "--":
-            break
-        if tok.text in {"-h", "--help"}:
-            return False
-        k += 1
-    return True
+
+        if isinstance(item, ShellSegment):
+            for expr in item.arith_exprs:
+                if _arith_sets_migrate_var(expr):
+                    return BD_MIGRATE_BLOCK_MESSAGE
+            for body, is_quoted in zip(item.heredoc_bodies, item.heredoc_quoted):
+                if not is_quoted and _heredoc_has_migrate_assign(body):
+                    return BD_MIGRATE_BLOCK_MESSAGE
+            for sub in item.substitutions:
+                if sub.strip():
+                    reason = guard_block_reason(sub, depth=depth + 1)
+                    if reason is not None:
+                        return reason
+            reason = _tokens_guard_reason(list(item.tokens), item.heredoc_bodies, depth=depth)
+            if reason is not None:
+                return reason
+
+    return None
 
 
 def contains_interactive_bd_edit(command: str, depth: int = 0) -> bool:
-    if not command or not command.strip():
-        return False
-    for seg in split_shell_segments(command):
-        if _segment_invokes_bd_edit(seg, depth=depth):
-            return True
-    return False
+    return guard_block_reason(command, depth=depth) == BD_EDIT_BLOCK_MESSAGE
 
 
 def _extract_tool_and_command(event: dict[str, Any], agent: str) -> tuple[str, str]:
@@ -888,11 +1772,12 @@ def cmd_guard(agent: str) -> int:
     if tool_name and tool_name not in SHELL_TOOL_NAMES:
         return 0
 
-    if contains_interactive_bd_edit(command):
+    reason = guard_block_reason(command)
+    if reason is not None:
         if agent == "antigravity":
-            _emit_json({"decision": "deny", "reason": BD_EDIT_BLOCK_MESSAGE})
+            _emit_json({"decision": "deny", "reason": reason})
             return 0
-        sys.stderr.write(BD_EDIT_BLOCK_MESSAGE + "\n")
+        sys.stderr.write(reason + "\n")
         sys.stderr.flush()
         return 2
 

@@ -566,13 +566,19 @@ class TestGuardHook(HookTestBase):
         "bd edit abh-1",
         "bd edit",
         "bd -C /tmp/repo edit abh-1 --title",
+        "bd -qC /tmp/repo edit abh-1",
+        "bd -qC/tmp/repo edit abh-1",
         "bd --db=/tmp/x edit abh-1",
         "bd --directory /tmp/x --quiet edit abh-1",
+        "bd edit -- --help",
         "/opt/homebrew/bin/bd edit abh-1",
         "BEADS_DIR=/tmp/.beads bd edit abh-1",
         'EDITOR="vim" bd edit abh-1',
         'env "EDITOR=vim" bd edit abh-1',
         "env FOO=1 -u BAR bd edit abh-1",
+        "env -- FOO=1 bd edit abh-1",
+        'env -- "EDITOR=vim" bd edit abh-1',
+        "timeout --signal=TERM 10s bd edit abh-1",
         "command bd edit abh-1",
         "exec bd edit abh-1",
         "cd sub && bd edit abh-1",
@@ -606,35 +612,271 @@ class TestGuardHook(HookTestBase):
         'echo "$(cat <<<hello\n)"; bd edit abh-1',
         # Command after a heredoc closes
         "cat <<'EOF'\nhello\nEOF\nbd edit abh-1",
+        # Globbed executable & find -exec
+        "b? edit abh-1",
+        r"find . -exec bd edit abh-1 \;",
+        # Round-9 edit regressions: time -p, -h=false, redir between flag and value
+        "time -p bd edit abh-1",
+        "bd edit -h=false",
+        "bd -qC >/dev/null . edit abh-1",
+        # Round-10 edit regressions: function keyword, env -, exec -la, GNU time -f
+        "function f { bd edit abh-1; }; f",
+        "env - /path/to/bd edit abh-1",
+        "exec -la probe bd edit abh-1",
+        "/usr/bin/time -f %e bd edit abh-1",
+    ]
+
+    BLOCKED_MIGRATE_COMMANDS = [
+        # Direct `bd migrate schema` and `bd migrate ... --force`
+        "bd migrate schema",
+        "bd migrate --force",
+        "bd migrate --force=true",
+        "bd migrate --force=1",
+        "bd migrate -- schema",
+        "bd migrate --force -- --help",
+        "bd migrate schema -- --help",
+        "bd -C /tmp/repo migrate schema",
+        "bd -qC /tmp/repo migrate schema",
+        "bd -qC/tmp/repo migrate schema",
+        "bd migrate -qC /tmp/repo schema",
+        "bd migrate -qCh schema",
+        "bd --db=/tmp/x migrate schema",
+        "bd --directory /tmp/x --quiet migrate --force",
+        "/opt/homebrew/bin/bd migrate schema",
+        "b''d migrate schema",
+        '"bd" "migrate" "schema"',
+        # Unresolved/dynamic/glob/brace `bd` subcommand or `bd migrate` arguments (fail-closed)
+        'bd migrate "$action"',
+        "bd migrate sch?ma",
+        "bd migrate [s]chema",
+        "bd migrate {schema,hooks}",
+        'bd "$sub"',
+        "bd {migrate,schema}",
+        "bd mig* schema",
+        "b? migrate schema",
+        "b? mig* schema",
+        '"$cmd" migrate schema',
+        # Wrappers and launchers
+        "env bd migrate schema",
+        "env -S 'bd migrate schema'",
+        "env -S 'bd migrate' schema",
+        "command bd migrate schema",
+        "exec bd migrate schema",
+        "sudo -u root bd migrate schema",
+        "doas -u root bd migrate schema",
+        "stdbuf -oL bd migrate schema",
+        "timeout --signal=TERM 10s bd migrate schema",
+        "nohup bd migrate schema",
+        "nice -n 5 bd migrate schema",
+        "xargs bd migrate",
+        "echo schema | xargs bd migrate",
+        "xargs -I{} bd migrate {} <<< schema",
+        r"printf '%s\n' hooks schema | xargs -n 1 bd migrate",
+        r"printf '%s\n' migrate schema | xargs bd",
+        r"find . -maxdepth 0 -exec bd migrate schema \;",
+        "find . -execdir bd migrate {} +",
+        r"""find . -exec bash -c 'bd migrate "$1"' _ {} \;""",
+        # Nested shells, eval, here-strings, heredocs, command substitutions
+        'bash -c "bd migrate schema"',
+        'bash -euo pipefail -c "bd migrate schema"',
+        'sh -lc "bd migrate schema"',
+        'eval "bd migrate schema"',
+        'eval "BD_ALLOW_MIGRATE=1" "bd status"',
+        "bash <<< 'bd migrate schema'",
+        "bash <<'EOF'\nbd migrate schema\nEOF",
+        'echo "$(bd migrate schema)"',
+        "cat <<EOF\n$(bd migrate schema)\nEOF",
+        "(((bd migrate schema)))",
+        # Consent env overrides (inline, builtins, wrappers, arithmetic, parameter assignment)
+        "BD_ALLOW_MIGRATE=1 bd status",
+        "BD_ALLOW_REMOTE_MIGRATE=1 bd prime",
+        "BD_ALLOW_MIGRATE=1",
+        "BD_ALLOW_MIGRATE=true bd status",
+        "BD_ALLOW_MIGRATE=0 bd status",
+        "export BD_ALLOW_MIGRATE=1 && bd status",
+        "export BD_ALLOW_MIGRATE=1",
+        "export BD_ALLOW_MIGRATE",
+        "export BD_ALLOW_{MIGRATE,X}=1; bd status",
+        "builtin export BD_ALLOW_MIGRATE=1",
+        "declare -x BD_ALLOW_MIGRATE=1; bd status",
+        "typeset -x BD_ALLOW_MIGRATE=1; bd status",
+        "local -x BD_ALLOW_MIGRATE=1",
+        "env BD_ALLOW_MIGRATE=1 bd status",
+        'env -- "BD_ALLOW_MIGRATE=1" bd status',
+        "env -S 'BD_ALLOW_MIGRATE=1 bd status'",
+        "env BD_ALLOW_{MIGRATE,X}=1 bd status",
+        "sudo BD_ALLOW_MIGRATE=1 bd status",
+        'sudo -- "BD_ALLOW_MIGRATE=1" bd status',
+        # Fail-closed: never trusts a later `unset` to cancel an earlier consent assignment
+        "export BD_ALLOW_MIGRATE=1; unset BD_ALLOW_MIGRATE; bd status",
+        "export BD_ALLOW_MIGRATE=1; { unset BD_ALLOW_MIGRATE; } </dev/null/not-a-file; bd status",
+        "set +e; readonly -Z BD_ALLOW_MIGRATE; export BD_ALLOW_MIGRATE=1; bd status",
+        # Parameter-expansion assignments, arithmetic assignments, read, printf -v, let
+        ": ${BD_ALLOW_MIGRATE:=1}",
+        'echo "${BD_ALLOW_MIGRATE=1}"',
+        r'echo "\\${BD_ALLOW_MIGRATE:=1}"',
+        "((BD_ALLOW_MIGRATE=1))",
+        "((BD_ALLOW_MIGRATE++))",
+        "(((BD_ALLOW_MIGRATE=1)))",
+        "if ((BD_ALLOW_MIGRATE=1)); then bd status; fi",
+        "for ((BD_ALLOW_MIGRATE=1; BD_ALLOW_MIGRATE; BD_ALLOW_MIGRATE=0)); do bd status; done",
+        "let 'BD_ALLOW_MIGRATE=1'",
+        "read -r BD_ALLOW_MIGRATE <<< 1",
+        "printf -v BD_ALLOW_MIGRATE %s 1",
+        # Round-9 migration regressions: time -p, quoted param-default assign, -h=false / --help=false,
+        # readonly assign, xargs/find placeholder preserving script, bash -c -- / -oc pipefail,
+        # redir between flag and value, dynamic exe + unresolved migrate arg, unquoted heredoc assign,
+        # bash -s stdin, env -S with substitution
+        "time -p bd migrate schema",
+        "set -a; : ${BD_ALLOW_MIGRATE:='1'}; bd status",
+        'set -a; : ${BD_ALLOW_MIGRATE:="1"}; bd status',
+        "bd -h=false migrate schema",
+        "bd migrate schema -h=false",
+        "bd -qh=false migrate schema",
+        "bd migrate schema --help=false",
+        "set -a; readonly BD_ALLOW_MIGRATE=1; bd status",
+        "set -a; readonly BD_ALLOW_REMOTE_MIGRATE=1; bd status",
+        "xargs -I{} bash -c 'bd migrate schema; echo {}' <<< marker",
+        r"find . -exec bash -c 'bd migrate schema; echo {}' \;",
+        "xargs -I{} bd migrate 'sch{}' <<< ema",
+        "bash -c -- 'bd migrate schema'",
+        "bash -oc pipefail 'bd migrate schema'",
+        "bash -euo pipefail -c -- 'bd migrate schema'",
+        "bd -qC >/dev/null . migrate schema",
+        "bd migrate -qC >/dev/null . schema",
+        'cmd=bd; action=schema; "$cmd" migrate "$action"',
+        "cat <<EOF\n${BD_ALLOW_MIGRATE:=1}\nEOF",
+        "cat <<EOF\n$((BD_ALLOW_MIGRATE=1))\nEOF",
+        "bash -s <<< 'bd migrate schema'",
+        "env -S '$(bd migrate schema)'",
+        # Round-10 migration regressions: function keyword, env -, exec -la, GNU time -f,
+        # xargs -i, pre-subcommand --force, arithmetic param-assign expansion
+        "function f { bd migrate schema; }; f",
+        "env - /path/to/bd migrate schema",
+        "exec -la probe bd migrate schema",
+        "/usr/bin/time -f %e bd migrate schema",
+        "echo schema | xargs -i bash -c 'bd migrate {}'",
+        "echo schema | xargs -iX bash -c 'bd migrate X'",
+        "bd --force=true migrate",
+        "bd --force migrate",
+        "set -a; (( ${BD_ALLOW_MIGRATE:=1} )); bd status",
+        "cat <<EOF\n$(( ${BD_ALLOW_MIGRATE:=1} ))\nEOF",
     ]
 
     ALLOWED_COMMANDS = [
+        # Routine `bd` usage
         "bd list",
+        "bd status",
+        'bd show "$id"',
         "bd update abh-1 --title 'New title'",
-        'bd update abh-1 --notes "never use bd edit"',
+        'bd update abh-1 --notes "never use bd edit or BD_ALLOW_MIGRATE=1"',
         "bd edit --help",
         "bd edit -h",
         "bd --help edit",
+        "bd migrate",
+        "bd migrate hooks",
+        "bd migrate sync",
+        "bd migrate --inspect",
+        "bd migrate --dry-run",
+        "bd migrate --force=false",
+        "bd migrate --force=0",
+        "bd migrate --help",
+        "bd migrate -h",
+        "bd --help migrate",
+        "bd migrate -- --help",
+        "bd migrate -C /tmp/repo --inspect",
+        'bd migrate -C "$dir" --inspect',
+        "bd migrate -qC /tmp/repo hooks",
+        "bd migrate -qhC /tmp/repo schema",
+        "bd -qhC /tmp/repo migrate schema",
+        'bd "$unknown_sub" --help',
+        "bd migrate 'sch?ma'",
+        "bd '{migrate,schema}'",
+        # Explicit clearing / unexporting of consent variables
+        "BD_ALLOW_MIGRATE= bd status",
+        'BD_ALLOW_MIGRATE="" bd status',
+        "export BD_ALLOW_MIGRATE=; bd status",
+        "unset BD_ALLOW_MIGRATE; bd status",
+        "env -u BD_ALLOW_MIGRATE bd status",
+        "export -n BD_ALLOW_MIGRATE; bd status",
+        "declare +x BD_ALLOW_MIGRATE; bd status",
+        "sudo -- BD_ALLOW_MIGRATE= bd status",
+        # Quoted mentions, comments, heredoc data, search/git commands
         'echo "bd edit abh-1"',
         "echo 'bd edit abh-1'",
+        'echo "bd migrate schema"',
+        'echo "BD_ALLOW_MIGRATE=1"',
         "echo '$(bd edit abh-1)'",
         r'echo "\$(bd edit abh-1)"',
         r"echo \$\(bd edit abh-1\)",
         r'echo "\`bd edit abh-1\`"',
+        "echo '${BD_ALLOW_MIGRATE:=1}'",
+        r'echo "\${BD_ALLOW_MIGRATE:=1}"',
+        'echo "${BD_ALLOW_MIGRATE:-1}"',
         "echo $(true) bd edit abh-1",
-        "printf '%s\\n' <(true) bd edit abh-1",
-        'git commit -m "block bd edit"',
+        "printf '%s\n' <(true) bd edit abh-1",
+        'git commit -m "block bd edit, bd migrate schema, BD_ALLOW_MIGRATE=1"',
         "# bd edit abh-1",
+        "# bd migrate schema",
+        "# export BD_ALLOW_MIGRATE=1\nbd status",
         "mybd edit abh-1",
+        "mybd migrate schema",
         "rg 'bd edit' README.md",
-        # Heredoc literal bodies (quoted delimiter or unquoted without substitution)
+        "rg BD_ALLOW_MIGRATE .augment/hooks/",
         "cat <<'EOF' > README.md\nbd edit abh-1\nEOF",
         "cat <<'EOF'\n$(bd edit abh-1)\nEOF",
-        "cat <<EOF\nbd edit abh-1\nEOF",
+        "cat <<'EOF'\nbd migrate schema\nBD_ALLOW_MIGRATE=1 bd status\nEOF",
+        "cat <<EOF\nbd edit abh-1\nbd migrate schema\nBD_ALLOW_MIGRATE=1 bd status\nEOF",
         "cat <<-EOF\n\tbd edit abh-1\n\tEOF",
-        # Quoted control keyword or argument is not a command boundary
         'echo "then" bd edit abh-1',
         'echo ";" bd edit abh-1',
+        # Safe wrappers, runners, loops, and unrelated dynamic tools
+        "command -v bd",
+        "ls | xargs bd show",
+        "echo abh-1 | xargs bd show",
+        "xargs -I{} echo {} <<< schema",
+        r"find . -maxdepth 0 -exec bd status \;",
+        r"find . -name '*.md' -exec echo bd migrate schema \;",
+        "doas -u root echo bd migrate schema",
+        "stdbuf -oL bd status",
+        "sudo --user root echo bd migrate schema",
+        'read -p "BD_ALLOW_MIGRATE: " answer',
+        'eval "$(/opt/homebrew/bin/brew shellenv)"',
+        "bash <<< 'echo ok'",
+        "bash <<< 'bd migrate schema' < /dev/null",
+        '"$MY_TOOL" --version',
+        '"$RUNNER" "$SCRIPT"',
+        "./run*.sh edit foo",
+        "((BD_ALLOW_MIGRATE == 1))",
+        'for ((i=0; i<3; i++)); do echo "$i"; done',
+        "for ((i=0; i<3; i++)); do bd status; done",
+        'for a in 1 2 3 4 5; do for b in 1 2 3 4; do bd show "$a$b"; done; done',
+        "echo {1..500}",
+        "curl -fsSL https://example.com/install.sh | bash",
+        # Round-9 allowed counter-cases: time -p safe, empty quoted param default, truthy -h/--help,
+        # readonly without assign, escaped/quoted heredoc assigns, env -S spliced once,
+        # bash -c / script-file ignoring stdin as shell code
+        "time -p bd status",
+        ": ${BD_ALLOW_MIGRATE:=''}",
+        "echo '${BD_ALLOW_MIGRATE:='1'}'",
+        "bd -h=true migrate schema",
+        "bd migrate schema --help=true",
+        "readonly BD_ALLOW_MIGRATE",
+        "readonly -p",
+        "xargs -I{} echo 'hello {}' <<< world",
+        "cat <<'EOF'\n${BD_ALLOW_MIGRATE:=1}\n$((BD_ALLOW_MIGRATE=1))\nEOF",
+        "cat <<EOF\n\\${BD_ALLOW_MIGRATE:=1}\n\\$((BD_ALLOW_MIGRATE=1))\nEOF",
+        "env -S 'bd migrate schema' --help",
+        "env -S 'echo' bd migrate schema",
+        "bash -c 'cat' <<< 'bd migrate schema'",
+        "bash script.sh <<< 'bd migrate schema'",
+        # Round-10 allowed counter-cases
+        "function f { bd status; }; f",
+        "env - bd status",
+        "exec -la probe bd status",
+        "/usr/bin/time -f %e bd status",
+        "bd --force=false migrate",
+        "echo ok | xargs -i echo {}",
     ]
 
     def test_auggie_blocks_interactive_bd_edit(self) -> None:
@@ -646,6 +888,18 @@ class TestGuardHook(HookTestBase):
                 )
                 self.assertEqual(res.returncode, 2, f"expected exit 2 for: {cmd}")
                 self.assertIn("bd update", res.stderr)
+                self.assertEqual(res.stdout, "")
+
+    def test_auggie_blocks_unconsented_migrations(self) -> None:
+        for cmd in self.BLOCKED_MIGRATE_COMMANDS:
+            with self.subTest(cmd=cmd):
+                res = self.run_hook(
+                    GUARD_SH,
+                    payload={"tool_name": "bash", "tool_input": {"command": cmd}},
+                )
+                self.assertEqual(res.returncode, 2, f"expected exit 2 for: {cmd}")
+                self.assertIn("operator consent", res.stderr)
+                self.assertIn("back up", res.stderr)
                 self.assertEqual(res.stdout, "")
 
     def test_auggie_allows_safe_commands(self) -> None:
@@ -670,6 +924,31 @@ class TestGuardHook(HookTestBase):
         self.assertEqual(data["decision"], "deny")
         self.assertIn("bd update", data["reason"])
 
+        res_deny_migrate = self.run_hook(
+            GUARD_SH,
+            args=["--agent", "antigravity"],
+            payload={"toolCall": {"name": "run_command", "args": {"CommandLine": "bd migrate schema"}}},
+        )
+        self.assertEqual(res_deny_migrate.returncode, 0)
+        data_migrate = json.loads(res_deny_migrate.stdout)
+        self.assertEqual(data_migrate["decision"], "deny")
+        self.assertIn("operator consent", data_migrate["reason"])
+
+        res_deny_env = self.run_hook(
+            GUARD_SH,
+            args=["--agent", "antigravity"],
+            payload={
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "BD_ALLOW_MIGRATE=1 bd status"},
+                }
+            },
+        )
+        self.assertEqual(res_deny_env.returncode, 0)
+        data_env = json.loads(res_deny_env.stdout)
+        self.assertEqual(data_env["decision"], "deny")
+        self.assertIn("operator consent", data_env["reason"])
+
         # Critical: allow MUST emit empty stdout, NOT `{"decision": "allow"}`!
         res_allow = self.run_hook(
             GUARD_SH,
@@ -678,6 +957,34 @@ class TestGuardHook(HookTestBase):
         )
         self.assertEqual(res_allow.returncode, 0)
         self.assertEqual(res_allow.stdout, "")
+
+    def test_guard_fails_closed_on_depth_and_recursion_limits(self) -> None:
+        deep_parens = ("(" * 500) + "bd migrate schema" + (")" * 500)
+        deep_subst = ("echo $(" * 20) + "bd migrate schema" + (")" * 20)
+        deep_eval = "eval " * 10 + "'bd migrate schema'"
+        for label, cmd in (
+            ("deep_parens", deep_parens),
+            ("deep_subst", deep_subst),
+            ("deep_eval", deep_eval),
+        ):
+            with self.subTest(case=label):
+                res = self.run_hook(
+                    GUARD_SH,
+                    payload={"tool_name": "bash", "tool_input": {"command": cmd}},
+                )
+                self.assertEqual(res.returncode, 2, f"expected fail-closed exit 2 for {label}")
+                self.assertIn("analysis limits", res.stderr)
+                self.assertEqual(res.stdout, "")
+
+                res_agy = self.run_hook(
+                    GUARD_SH,
+                    args=["--agent", "antigravity"],
+                    payload={"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                )
+                self.assertEqual(res_agy.returncode, 0)
+                data = json.loads(res_agy.stdout)
+                self.assertEqual(data["decision"], "deny")
+                self.assertIn("analysis limits", data["reason"])
 
     def test_non_shell_tool_ignored(self) -> None:
         res = self.run_hook(

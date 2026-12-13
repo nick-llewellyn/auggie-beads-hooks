@@ -5,7 +5,7 @@ Splits a shell command string into simple command segments while preserving:
   - single quotes ('...'), double quotes ("..."), and ANSI-C quotes ($'...')
   - backslash escapes and backslash-newline line continuations
   - `#` comments at word boundaries
-  - unquoted command separators (`;`, `&&`, `||`, `|`, `&`, `(`, `)`, newline)
+  - unquoted command separators (`;`, `&&`, `||`, `|`, `|&`, `&`, `(`, `)`, newline)
     strictly distinguished from quoted literals such as `echo ';'`
   - unquoted redirection operators (`>`, `>>`, `>|`, `>&`, `&>`, `&>>`, `<`,
     `<&`, `<>`, `<<<`, `<<`, `<<-`, plus optional leading fd digits like `2>`)
@@ -360,7 +360,7 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
     """Tokenize `command` into an ordered stream of `ShellSegment` and `ShellOp`.
 
     Preserves unquoted shell control/grouping operators (`;`, `;;`, `\\n`,
-    `&&`, `||`, `|`, `&`, `(`, `)`) and attaches command/process/arithmetic/
+    `&&`, `||`, `|`, `|&`, `&`, `(`, `)`) and attaches command/process/arithmetic/
     heredoc substitutions to the `ShellSegment` at their lexical execution site.
     """
     items: list[ShellItem] = []
@@ -568,24 +568,23 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
                     i, hd_body, hd_subs = _consume_one_heredoc_body(
                         command, i, delim, strip_tabs, delim_quoted
                     )
-                    if hd_body or hd_subs:
-                        if isinstance(seg_idx, int) and isinstance(items[seg_idx], ShellSegment):
-                            orig = items[seg_idx]
-                            items[seg_idx] = ShellSegment(
-                                orig.tokens,
-                                orig.substitutions + tuple(hd_subs),
-                                orig.heredoc_substitutions + tuple(hd_subs),
-                                orig.heredoc_bodies + ((hd_body,) if hd_body else ()),
+                    if isinstance(seg_idx, int) and isinstance(items[seg_idx], ShellSegment):
+                        orig = items[seg_idx]
+                        items[seg_idx] = ShellSegment(
+                            orig.tokens,
+                            orig.substitutions + tuple(hd_subs),
+                            orig.heredoc_substitutions + tuple(hd_subs),
+                            orig.heredoc_bodies + (hd_body,),
+                        )
+                    elif hd_body or hd_subs:
+                        items.append(
+                            ShellSegment(
+                                (),
+                                tuple(hd_subs),
+                                tuple(hd_subs),
+                                (hd_body,) if hd_body else (),
                             )
-                        else:
-                            items.append(
-                                ShellSegment(
-                                    (),
-                                    tuple(hd_subs),
-                                    tuple(hd_subs),
-                                    (hd_body,) if hd_body else (),
-                                )
-                            )
+                        )
                 pending_heredocs.clear()
             continue
 
@@ -675,7 +674,10 @@ def tokenize_shell_units(command: str) -> list[ShellItem]:
 
         if ch in {"&", "|"}:
             flush_seg()
-            if i + 1 < n and command[i + 1] == ch:
+            if ch == "|" and i + 1 < n and command[i + 1] == "&":
+                items.append(ShellOp("|&"))
+                i += 2
+            elif i + 1 < n and command[i + 1] == ch:
                 items.append(ShellOp(ch + ch))
                 i += 2
             else:

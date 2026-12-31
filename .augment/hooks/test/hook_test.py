@@ -61,7 +61,7 @@ def find_store(start: Path):
     while True:
         cand = cur / ".beads"
         if cand.is_dir():
-            if any((cand / m).exists() for m in ("metadata.json", "config.yaml", "dolt", "embeddeddolt", "proxieddb", "redirect")):
+            if any((cand / m).exists() for m in ("metadata.json", "config.yaml", "dolt", "embeddeddolt", "redirect")):
                 return cand
         if (cur / ".git").exists():
             # Support linked git worktrees (.git file pointing to main repo)
@@ -565,9 +565,9 @@ class TestPrimeHook(HookTestBase):
         self.assertIn("bd dolt remote list", res_sync.stderr)
         self.assertIn(str(ws), res_sync.stderr)
 
-    def test_sets_bd_no_personal_remotes_and_recognizes_proxieddb_store(self) -> None:
-        ws = self.tmp / "proxied-repo"
-        (ws / ".beads" / "proxieddb").mkdir(parents=True)
+    def test_sets_bd_no_personal_remotes_for_prime_and_sync(self) -> None:
+        ws = self.tmp / "local-repo"
+        self.make_store(ws)
         res_prime = self.run_hook(
             PRIME_SH,
             payload={"workspace_roots": [str(ws)]},
@@ -666,6 +666,13 @@ class TestGuardHook(HookTestBase):
         "bd --remote personal edit abh-1",
         "bd --remote=personal edit abh-1",
         "bd -qR >/dev/null personal edit abh-1",
+        'bd -R "$rem" edit abh-1',
+        'bd --remote "$rem" edit abh-1',
+        'bd -R"$rem" edit abh-1',
+        'bd --remote="$rem" edit abh-1',
+        "bd edit -R $rem --help",
+        "bd edit -R {p,--} --help",
+        "bd edit $x --help",
     ]
 
     BLOCKED_MIGRATE_COMMANDS = [
@@ -815,6 +822,34 @@ class TestGuardHook(HookTestBase):
         "bd migrate -qRh schema",
         "bd -qR >/dev/null personal migrate schema",
         "bd migrate -qR >/dev/null personal schema",
+        # Shell expansions on global value flags that can change argument count
+        "bd -R {personal,edit} abh-1",
+        "bd --remote {personal,edit} abh-1",
+        "bd -qR {personal,edit} abh-1",
+        "bd -R $rem abh-1",
+        "bd --remote $rem abh-1",
+        "bd -qR $rem abh-1",
+        "bd -R$rem abh-1",
+        "bd -R{personal,edit} abh-1",
+        "bd --remote=$rem abh-1",
+        "bd --remote={personal,edit} abh-1",
+        'bd -R "$@" abh-1',
+        'bd -R "${remotes[@]}" abh-1',
+        "bd -C $dir status",
+        "bd -${h:-q} migrate schema",
+        'bd -q"${h:-h}" migrate schema',
+        'bd -"$f" personal edit abh-1',
+        'bd --"$flag" personal edit abh-1',
+        "bd migrate -R {p,schema}",
+        "bd migrate --remote {p,schema}",
+        "bd migrate -qR {p,schema}",
+        "bd migrate -R $rem",
+        "bd migrate --remote $rem",
+        "bd migrate -qR $rem",
+        "bd migrate -R$rem",
+        "bd migrate --remote=$rem",
+        'bd migrate -R "$@"',
+        "bd migrate -R $rem --help",
     ]
 
     ALLOWED_COMMANDS = [
@@ -937,7 +972,20 @@ class TestGuardHook(HookTestBase):
         "bd -qhR personal migrate schema",
         "bd migrate -R personal --inspect",
         'bd migrate -R "$rem" --inspect',
+        'bd migrate --remote "$rem" --inspect',
+        'bd migrate -qR "$rem" --inspect',
+        'bd migrate -R"$rem" --inspect',
+        'bd migrate --remote="$rem" --inspect',
         "bd migrate -qhR personal schema",
+        'bd -R "$rem" status',
+        'bd --remote "$rem" status',
+        'bd -qR "$rem" status',
+        'bd -R"$rem" status',
+        'bd --remote="$rem" status',
+        "bd -R '{personal,edit}' status",
+        'bd -R "{personal,edit}" status',
+        'bd -R "${email:-a@b.com}" status',
+        'bd edit -R "$rem" --help',
     ]
 
     def test_auggie_blocks_interactive_bd_edit(self) -> None:

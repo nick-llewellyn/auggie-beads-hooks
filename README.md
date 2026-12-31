@@ -56,7 +56,7 @@ Every hook discovers stores by running `bd where` from each workspace root
 (so ambient `BD_REMOTE` or user default personal remotes in `bd 1.5+` cannot
 redirect local workspace probes) and verifying that the resolved `.beads/`
 directory contains project files (`metadata.json`, `config.yaml`, `dolt/`,
-`embeddeddolt/`, `proxieddb/`, `redirect`, or a non-backup `*.db`).
+`embeddeddolt/`, `redirect`, or a non-backup `*.db`).
 
 - Linked git worktrees (such as Orca workspaces under `~/orca/workspaces/`)
   resolve cleanly to the main clone's `.beads/` store even when no `.beads/`

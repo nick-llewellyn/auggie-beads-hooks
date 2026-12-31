@@ -243,12 +243,12 @@ def read_event_json() -> dict[str, Any]:
 
 
 def holds_store(beads_dir: Path) -> bool:
-    """Return True if `beads_dir` holds Beads project files (matches bd 1.5.1 local store layouts)."""
+    """Return True if `beads_dir` holds Beads project files (matches bd 1.5.1)."""
     if not beads_dir.is_dir():
         return False
-    for marker in ("metadata.json", "config.yaml", "dolt", "embeddeddolt", "proxieddb", "redirect"):
+    for marker in ("metadata.json", "config.yaml", "dolt", "embeddeddolt", "redirect"):
         p = beads_dir / marker
-        if marker in {"dolt", "embeddeddolt", "proxieddb"}:
+        if marker in {"dolt", "embeddeddolt"}:
             if p.is_dir():
                 return True
         elif marker == "redirect":
@@ -872,6 +872,20 @@ def _token_has_unquoted_glob(tok: Token) -> bool:
     return False
 
 
+def _has_unquoted_brace_span(text: str) -> bool:
+    """Return True if `text` contains a balanced `{...,...}` or `{... .. ...}` brace span."""
+    stack: list[int] = []
+    for idx, ch in enumerate(text):
+        if ch == "{":
+            stack.append(idx)
+        elif ch == "}" and stack:
+            start = stack.pop()
+            inner = text[start + 1 : idx]
+            if "," in inner or ".." in inner:
+                return True
+    return False
+
+
 def _token_has_unquoted_brace(tok: Token) -> bool:
     """Return True if `tok` contains an unquoted brace-expansion candidate (`{a,b}` / `{1..3}`)."""
     buf: list[str] = []
@@ -890,15 +904,62 @@ def _token_has_unquoted_brace(tok: Token) -> bool:
                 continue
             buf.append(ch)
             i += 1
-    unquoted = "".join(buf)
-    start = unquoted.find("{")
-    if start < 0:
-        return False
-    end = unquoted.find("}", start + 1)
-    if end < 0:
-        return False
-    inner = unquoted[start + 1 : end]
-    return "," in inner or ".." in inner
+    return _has_unquoted_brace_span("".join(buf))
+
+
+def _double_quoted_has_multiword_expansion(chunk: str) -> bool:
+    """Return True if a double-quoted chunk contains `$@` or array `[@]` expansion."""
+    i = 0
+    n = len(chunk)
+    while i < n:
+        ch = chunk[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n:
+            nxt = chunk[i + 1]
+            if nxt == "@":
+                return True
+            if nxt == "{":
+                end = chunk.find("}", i + 2)
+                inner = chunk[i + 2 : end] if end >= 0 else chunk[i + 2 :]
+                if (
+                    inner == "@"
+                    or (len(inner) > 1 and inner[0] == "@" and not (inner[1].isalnum() or inner[1] == "_"))
+                    or "[@]" in inner
+                    or (inner.startswith("!") and inner.endswith("@"))
+                ):
+                    return True
+                i += 2
+                continue
+        i += 1
+    return False
+
+
+def _token_can_change_argc(tok: Token) -> bool:
+    """Return True if shell expansion of `tok` can produce 0 or 2+ arguments."""
+    if _token_has_unquoted_glob(tok) or _token_has_unquoted_brace(tok):
+        return True
+    for chunk, mode in _token_parts(tok):
+        if mode == "u":
+            i = 0
+            n = len(chunk)
+            while i < n:
+                ch = chunk[i]
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == "`":
+                    return True
+                if ch == "$" and i + 1 < n:
+                    nxt = chunk[i + 1]
+                    if nxt.isalnum() or nxt in "_@*#?$!{(":
+                        return True
+                i += 1
+        elif mode == "d":
+            if _double_quoted_has_multiword_expansion(chunk):
+                return True
+    return False
 
 
 def _token_is_unresolved(tok: Token) -> bool:
@@ -1022,7 +1083,31 @@ def _consume_bd_short_cluster(flag_text: str) -> tuple[bool, bool]:
             return False, (i + 1 == len(chars))
         if i + 1 < len(chars) and chars[i + 1] == "=":
             return False, False
+        if not ch.isalpha():
+            return False, False
     return False, False
+
+
+def _is_attached_bd_short_value_flag(flag_text: str) -> bool:
+    """Return True if `flag_text` has literal short flag prefix ending in an attached value flag."""
+    chars = flag_text[1:]
+    for i, ch in enumerate(chars):
+        if ch in BD_SHORT_VALUE_FLAGS:
+            return i + 1 < len(chars)
+        if not ch.isalpha():
+            return False
+    return False
+
+
+def _is_safe_attached_bd_value_flag(tok: Token) -> bool:
+    """Return True if `tok` is a known `bd` value flag with an attached, fixed-argc value."""
+    if _token_can_change_argc(tok):
+        return False
+    if tok.text.startswith("--"):
+        return "=" in tok.text and tok.text.split("=", 1)[0] in BD_VALUE_FLAGS
+    if tok.text.startswith("-") and len(tok.text) > 1:
+        return _is_attached_bd_short_value_flag(tok.text)
+    return False
 
 
 def _has_help_flag(rest: list[Token]) -> bool:
@@ -1035,14 +1120,22 @@ def _has_help_flag(rest: list[Token]) -> bool:
         if _is_help_long_flag(tok.text):
             return True
         if tok.text in BD_VALUE_FLAGS:
+            if k + 1 < len(rest) and _token_can_change_argc(rest[k + 1]):
+                return False
             k += 2
             continue
         if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+            if _token_can_change_argc(tok):
+                return False
             saw_h, takes_val = _consume_bd_short_cluster(tok.text)
             if saw_h:
                 return True
+            if takes_val and k + 1 < len(rest) and _token_can_change_argc(rest[k + 1]):
+                return False
             k += 2 if takes_val else 1
             continue
+        if _token_can_change_argc(tok):
+            return False
         k += 1
     return False
 
@@ -1618,15 +1711,34 @@ def _tokens_guard_reason(
             idx += 1
             continue
         if tok.text in BD_VALUE_FLAGS:
+            if (is_known_bd or can_be_bd_glob) and idx + 1 < n and _token_can_change_argc(words[idx + 1]):
+                return BD_MIGRATE_BLOCK_MESSAGE
             idx += 2
             continue
         if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+            if (is_known_bd or can_be_bd_glob) and (
+                _token_can_change_argc(tok)
+                or (_token_is_unresolved(tok) and not _is_safe_attached_bd_value_flag(tok))
+            ):
+                return BD_MIGRATE_BLOCK_MESSAGE
             saw_h, takes_val = _consume_bd_short_cluster(tok.text)
             if saw_h:
                 return None
+            if (
+                (is_known_bd or can_be_bd_glob)
+                and takes_val
+                and idx + 1 < n
+                and _token_can_change_argc(words[idx + 1])
+            ):
+                return BD_MIGRATE_BLOCK_MESSAGE
             idx += 2 if takes_val else 1
             continue
         if tok.text in BD_BOOL_FLAGS or tok.text.startswith("-"):
+            if (is_known_bd or can_be_bd_glob) and (
+                _token_can_change_argc(tok)
+                or (_token_is_unresolved(tok) and not _is_safe_attached_bd_value_flag(tok))
+            ):
+                return BD_MIGRATE_BLOCK_MESSAGE
             idx += 1
             continue
         break
@@ -1652,6 +1764,7 @@ def _tokens_guard_reason(
         saw_help = False
         saw_force = pre_force
         saw_unresolved = False
+        saw_argc_change = False
         after_dd = False
         first_pos: str | None = None
         k = 0
@@ -1663,7 +1776,8 @@ def _tokens_guard_reason(
                 continue
             if not after_dd:
                 if _is_help_long_flag(tok.text):
-                    saw_help = True
+                    if not saw_argc_change:
+                        saw_help = True
                     k += 1
                     continue
                 if tok.text == "--force":
@@ -1674,24 +1788,43 @@ def _tokens_guard_reason(
                     val = tok.text.split("=", 1)[1].strip().lower()
                     if val not in {"false", "0", "f"}:
                         saw_force = True
+                    if _token_can_change_argc(tok):
+                        saw_unresolved = True
+                        saw_argc_change = True
                     k += 1
                     continue
                 if tok.text in BD_VALUE_FLAGS:
+                    if k + 1 < len(rest) and _token_can_change_argc(rest[k + 1]):
+                        saw_unresolved = True
+                        saw_argc_change = True
                     k += 2
                     continue
                 if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
-                    saw_h, takes_val = _consume_bd_short_cluster(tok.text)
-                    if saw_h:
-                        saw_help = True
-                    if _token_is_unresolved(tok):
+                    if _token_can_change_argc(tok):
                         saw_unresolved = True
+                        saw_argc_change = True
+                        k += 1
+                        continue
+                    saw_h, takes_val = _consume_bd_short_cluster(tok.text)
+                    if saw_h and not saw_argc_change:
+                        saw_help = True
+                    if _token_is_unresolved(tok) and not _is_safe_attached_bd_value_flag(tok):
+                        saw_unresolved = True
+                    if takes_val and k + 1 < len(rest) and _token_can_change_argc(rest[k + 1]):
+                        saw_unresolved = True
+                        saw_argc_change = True
                     k += 2 if takes_val else 1
                     continue
                 if tok.text.startswith("-"):
-                    if _token_is_unresolved(tok):
+                    if _token_can_change_argc(tok):
+                        saw_unresolved = True
+                        saw_argc_change = True
+                    elif _token_is_unresolved(tok) and not _is_safe_attached_bd_value_flag(tok):
                         saw_unresolved = True
                     k += 1
                     continue
+            if _token_can_change_argc(tok):
+                saw_argc_change = True
             if _token_is_unresolved(tok):
                 saw_unresolved = True
             if first_pos is None:

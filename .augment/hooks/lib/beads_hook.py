@@ -29,6 +29,9 @@ from shell_tokens import (
     ShellOp,
     ShellSegment,
     Token,
+    _read_arith_expansion,
+    _read_backtick,
+    _read_paren_subst,
     tokenize_shell_units,
 )
 
@@ -144,6 +147,9 @@ ARITH_MIGRATE_ASSIGN_RE = re.compile(
 PARAM_MIGRATE_ASSIGN_RE = re.compile(
     r"\$\{(?:BD_ALLOW_MIGRATE|BD_ALLOW_REMOTE_MIGRATE):?=([^}]+)\}"
 )
+DQ_MULTIWORD_PARAM_RE = re.compile(
+    r"^(?:!|@(?![A-Za-z0-9_])|[A-Za-z_][A-Za-z0-9_]*\[@\])"
+)
 
 MAX_GUARD_DEPTH = 6
 MAX_GUARD_PARENS = 64
@@ -164,6 +170,12 @@ BD_GUARD_LIMIT_BLOCK_MESSAGE = (
     "beads: command nesting exceeded guard analysis limits and could not be verified safe "
     "against 'bd edit' or unconsented schema migrations. Simplify the command or ask the "
     "operator to run it manually."
+)
+
+BD_AMBIGUOUS_FLAG_BLOCK_MESSAGE = (
+    "beads: unquoted or dynamic flag expansion before the 'bd' subcommand could not "
+    "be verified safe against 'bd edit' or schema migrations. Quote the flag value "
+    '(e.g. `bd -C "$dir" ...`) or use a literal flag instead.'
 )
 
 
@@ -908,27 +920,36 @@ def _token_has_unquoted_brace(tok: Token) -> bool:
 
 
 def _double_quoted_has_multiword_expansion(chunk: str) -> bool:
-    """Return True if a double-quoted chunk contains `$@` or array `[@]` expansion."""
+    """Return True if a double-quoted chunk contains `$@`, `${!ref}`, or array `[@]` expansion.
+
+    Skips nested `$(...)`, `$((...))`, and backtick substitution bodies because an
+    outer quoted substitution always produces a single argument and its body is
+    analyzed separately via `ShellSegment.substitutions`.
+    """
     i = 0
     n = len(chunk)
     while i < n:
         ch = chunk[i]
-        if ch == "\\":
+        if ch == "\\" and i + 1 < n and chunk[i + 1] in {'"', "\\", "$", "`"}:
             i += 2
+            continue
+        if ch == "`":
+            _, i = _read_backtick(chunk, i)
             continue
         if ch == "$" and i + 1 < n:
             nxt = chunk[i + 1]
+            if nxt == "(":
+                if chunk.startswith("$((", i):
+                    _, i, _ = _read_arith_expansion(chunk, i)
+                else:
+                    _, i = _read_paren_subst(chunk, i)
+                continue
             if nxt == "@":
                 return True
             if nxt == "{":
                 end = chunk.find("}", i + 2)
                 inner = chunk[i + 2 : end] if end >= 0 else chunk[i + 2 :]
-                if (
-                    inner == "@"
-                    or (len(inner) > 1 and inner[0] == "@" and not (inner[1].isalnum() or inner[1] == "_"))
-                    or "[@]" in inner
-                    or (inner.startswith("!") and inner.endswith("@"))
-                ):
+                if DQ_MULTIWORD_PARAM_RE.match(inner):
                     return True
                 i += 2
                 continue
@@ -1088,26 +1109,15 @@ def _consume_bd_short_cluster(flag_text: str) -> tuple[bool, bool]:
     return False, False
 
 
-def _is_attached_bd_short_value_flag(flag_text: str) -> bool:
-    """Return True if `flag_text` has literal short flag prefix ending in an attached value flag."""
-    chars = flag_text[1:]
-    for i, ch in enumerate(chars):
-        if ch in BD_SHORT_VALUE_FLAGS:
-            return i + 1 < len(chars)
-        if not ch.isalpha():
-            return False
-    return False
-
-
 def _is_safe_attached_bd_value_flag(tok: Token) -> bool:
-    """Return True if `tok` is a known `bd` value flag with an attached, fixed-argc value."""
+    """Return True if `tok` is a long `bd` value flag (`--flag=val`) with fixed-argc value.
+
+    Short-attached dynamic values like `-R"$rem"` are intentionally rejected because
+    an empty `$rem` collapses the token to bare `-R`, consuming the next word.
+    """
     if _token_can_change_argc(tok):
         return False
-    if tok.text.startswith("--"):
-        return "=" in tok.text and tok.text.split("=", 1)[0] in BD_VALUE_FLAGS
-    if tok.text.startswith("-") and len(tok.text) > 1:
-        return _is_attached_bd_short_value_flag(tok.text)
-    return False
+    return tok.text.startswith("--") and "=" in tok.text and tok.text.split("=", 1)[0] in BD_VALUE_FLAGS
 
 
 def _has_help_flag(rest: list[Token]) -> bool:
@@ -1125,7 +1135,9 @@ def _has_help_flag(rest: list[Token]) -> bool:
             k += 2
             continue
         if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
-            if _token_can_change_argc(tok):
+            if _token_can_change_argc(tok) or (
+                _token_is_unresolved(tok) and not _is_safe_attached_bd_value_flag(tok)
+            ):
                 return False
             saw_h, takes_val = _consume_bd_short_cluster(tok.text)
             if saw_h:
@@ -1712,7 +1724,7 @@ def _tokens_guard_reason(
             continue
         if tok.text in BD_VALUE_FLAGS:
             if (is_known_bd or can_be_bd_glob) and idx + 1 < n and _token_can_change_argc(words[idx + 1]):
-                return BD_MIGRATE_BLOCK_MESSAGE
+                return BD_AMBIGUOUS_FLAG_BLOCK_MESSAGE
             idx += 2
             continue
         if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
@@ -1720,7 +1732,7 @@ def _tokens_guard_reason(
                 _token_can_change_argc(tok)
                 or (_token_is_unresolved(tok) and not _is_safe_attached_bd_value_flag(tok))
             ):
-                return BD_MIGRATE_BLOCK_MESSAGE
+                return BD_AMBIGUOUS_FLAG_BLOCK_MESSAGE
             saw_h, takes_val = _consume_bd_short_cluster(tok.text)
             if saw_h:
                 return None
@@ -1730,7 +1742,7 @@ def _tokens_guard_reason(
                 and idx + 1 < n
                 and _token_can_change_argc(words[idx + 1])
             ):
-                return BD_MIGRATE_BLOCK_MESSAGE
+                return BD_AMBIGUOUS_FLAG_BLOCK_MESSAGE
             idx += 2 if takes_val else 1
             continue
         if tok.text in BD_BOOL_FLAGS or tok.text.startswith("-"):
@@ -1738,7 +1750,7 @@ def _tokens_guard_reason(
                 _token_can_change_argc(tok)
                 or (_token_is_unresolved(tok) and not _is_safe_attached_bd_value_flag(tok))
             ):
-                return BD_MIGRATE_BLOCK_MESSAGE
+                return BD_AMBIGUOUS_FLAG_BLOCK_MESSAGE
             idx += 1
             continue
         break
@@ -1800,7 +1812,9 @@ def _tokens_guard_reason(
                     k += 2
                     continue
                 if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
-                    if _token_can_change_argc(tok):
+                    if _token_can_change_argc(tok) or (
+                        _token_is_unresolved(tok) and not _is_safe_attached_bd_value_flag(tok)
+                    ):
                         saw_unresolved = True
                         saw_argc_change = True
                         k += 1
@@ -1808,8 +1822,6 @@ def _tokens_guard_reason(
                     saw_h, takes_val = _consume_bd_short_cluster(tok.text)
                     if saw_h and not saw_argc_change:
                         saw_help = True
-                    if _token_is_unresolved(tok) and not _is_safe_attached_bd_value_flag(tok):
-                        saw_unresolved = True
                     if takes_val and k + 1 < len(rest) and _token_can_change_argc(rest[k + 1]):
                         saw_unresolved = True
                         saw_argc_change = True
@@ -1821,6 +1833,7 @@ def _tokens_guard_reason(
                         saw_argc_change = True
                     elif _token_is_unresolved(tok) and not _is_safe_attached_bd_value_flag(tok):
                         saw_unresolved = True
+                        saw_argc_change = True
                     k += 1
                     continue
             if _token_can_change_argc(tok):

@@ -668,11 +668,37 @@ class TestGuardHook(HookTestBase):
         "bd -qR >/dev/null personal edit abh-1",
         'bd -R "$rem" edit abh-1',
         'bd --remote "$rem" edit abh-1',
-        'bd -R"$rem" edit abh-1',
         'bd --remote="$rem" edit abh-1',
         "bd edit -R $rem --help",
+        'bd edit -R"$rem" --help',
         "bd edit -R {p,--} --help",
         "bd edit $x --help",
+    ]
+
+    BLOCKED_AMBIGUOUS_FLAG_COMMANDS = [
+        # Pre-subcommand dynamic/argc-changing global flags emit a dedicated quoting/simplification warning
+        "bd -R {personal,edit} abh-1",
+        "bd --remote {personal,edit} abh-1",
+        "bd -qR {personal,edit} abh-1",
+        "bd -R $rem abh-1",
+        "bd --remote $rem abh-1",
+        "bd -qR $rem abh-1",
+        "bd -R$rem abh-1",
+        "bd -R{personal,edit} abh-1",
+        "bd --remote=$rem abh-1",
+        "bd --remote={personal,edit} abh-1",
+        'bd -R "$@" abh-1',
+        'bd -R "${remotes[@]}" abh-1',
+        'bd -R "${!ref}" abh-1',
+        'bd -R"$rem" personal edit abh-1',
+        'bd -qR"$rem" personal edit abh-1',
+        'bd -R"$rem" edit abh-1',
+        "bd -C $dir status",
+        "bd --actor $USER list",
+        "bd -${h:-q} migrate schema",
+        'bd -q"${h:-h}" migrate schema',
+        'bd -"$f" personal edit abh-1',
+        'bd --"$flag" personal edit abh-1',
     ]
 
     BLOCKED_MIGRATE_COMMANDS = [
@@ -822,24 +848,7 @@ class TestGuardHook(HookTestBase):
         "bd migrate -qRh schema",
         "bd -qR >/dev/null personal migrate schema",
         "bd migrate -qR >/dev/null personal schema",
-        # Shell expansions on global value flags that can change argument count
-        "bd -R {personal,edit} abh-1",
-        "bd --remote {personal,edit} abh-1",
-        "bd -qR {personal,edit} abh-1",
-        "bd -R $rem abh-1",
-        "bd --remote $rem abh-1",
-        "bd -qR $rem abh-1",
-        "bd -R$rem abh-1",
-        "bd -R{personal,edit} abh-1",
-        "bd --remote=$rem abh-1",
-        "bd --remote={personal,edit} abh-1",
-        'bd -R "$@" abh-1',
-        'bd -R "${remotes[@]}" abh-1',
-        "bd -C $dir status",
-        "bd -${h:-q} migrate schema",
-        'bd -q"${h:-h}" migrate schema',
-        'bd -"$f" personal edit abh-1',
-        'bd --"$flag" personal edit abh-1',
+        # Shell expansions on flags after `migrate` that can change argument count or attach emptiness
         "bd migrate -R {p,schema}",
         "bd migrate --remote {p,schema}",
         "bd migrate -qR {p,schema}",
@@ -849,6 +858,10 @@ class TestGuardHook(HookTestBase):
         "bd migrate -R$rem",
         "bd migrate --remote=$rem",
         'bd migrate -R "$@"',
+        'bd migrate -R "${!ref}"',
+        'bd migrate -R"$rem" personal schema',
+        'bd migrate -qR"$rem" personal schema',
+        'bd migrate -R"$rem" --help schema',
         "bd migrate -R $rem --help",
     ]
 
@@ -974,18 +987,21 @@ class TestGuardHook(HookTestBase):
         'bd migrate -R "$rem" --inspect',
         'bd migrate --remote "$rem" --inspect',
         'bd migrate -qR "$rem" --inspect',
-        'bd migrate -R"$rem" --inspect',
         'bd migrate --remote="$rem" --inspect',
         "bd migrate -qhR personal schema",
         'bd -R "$rem" status',
         'bd --remote "$rem" status',
         'bd -qR "$rem" status',
-        'bd -R"$rem" status',
         'bd --remote="$rem" status',
         "bd -R '{personal,edit}' status",
         'bd -R "{personal,edit}" status',
         'bd -R "${email:-a@b.com}" status',
+        'bd --actor "$(printf \'%s\' "$@")" status',
+        'bd --actor "`printf \'%s\' "$@"`" status',
+        'bd --actor "${actor//[@]/_}" status',
+        'bd --actor "${#remotes[@]}" status',
         'bd edit -R "$rem" --help',
+        'bd edit --remote="$rem" --help',
     ]
 
     def test_auggie_blocks_interactive_bd_edit(self) -> None:
@@ -1009,6 +1025,18 @@ class TestGuardHook(HookTestBase):
                 self.assertEqual(res.returncode, 2, f"expected exit 2 for: {cmd}")
                 self.assertIn("operator consent", res.stderr)
                 self.assertIn("back up", res.stderr)
+                self.assertEqual(res.stdout, "")
+
+    def test_auggie_blocks_ambiguous_bd_flag_expansions(self) -> None:
+        for cmd in self.BLOCKED_AMBIGUOUS_FLAG_COMMANDS:
+            with self.subTest(cmd=cmd):
+                res = self.run_hook(
+                    GUARD_SH,
+                    payload={"tool_name": "bash", "tool_input": {"command": cmd}},
+                )
+                self.assertEqual(res.returncode, 2, f"expected exit 2 for: {cmd}")
+                self.assertIn("Quote the flag value", res.stderr)
+                self.assertNotIn("back up", res.stderr)
                 self.assertEqual(res.stdout, "")
 
     def test_auggie_allows_safe_commands(self) -> None:
@@ -1057,6 +1085,16 @@ class TestGuardHook(HookTestBase):
         data_env = json.loads(res_deny_env.stdout)
         self.assertEqual(data_env["decision"], "deny")
         self.assertIn("operator consent", data_env["reason"])
+
+        res_deny_flag = self.run_hook(
+            GUARD_SH,
+            args=["--agent", "antigravity"],
+            payload={"toolCall": {"name": "run_command", "args": {"CommandLine": "bd -C $dir status"}}},
+        )
+        self.assertEqual(res_deny_flag.returncode, 0)
+        data_flag = json.loads(res_deny_flag.stdout)
+        self.assertEqual(data_flag["decision"], "deny")
+        self.assertIn("Quote the flag value", data_flag["reason"])
 
         # Critical: allow MUST emit empty stdout, NOT `{"decision": "allow"}`!
         res_allow = self.run_hook(

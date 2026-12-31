@@ -682,6 +682,15 @@ class TestGuardHook(HookTestBase):
         "bd -qC edit /tmp abh-1",
         "bd -qR edit --help",
         "bd -qC edit --help abh-1",
+        "bd -qC --help edit abh-1",
+        "bd -qC -h edit abh-1",
+        "bd -qC --actor abh-1 edit --actor --help -C .",
+        'bd -qC "$dir" edit abh-1',
+        "bd edit -h -h=false abh-1",
+        "bd edit --help --help=false abh-1",
+        "bd --help --help=false edit abh-1",
+        "bd -hh=false edit abh-1",
+        'bd edit --help "$flag" abh-1',
     ]
 
     BLOCKED_AMBIGUOUS_FLAG_COMMANDS = [
@@ -712,6 +721,19 @@ class TestGuardHook(HookTestBase):
         'bd -q"${h:-h}" migrate schema',
         'bd -"$f" personal edit abh-1',
         'bd --"$flag" personal edit abh-1',
+        "find . -exec bd -C {} status +",
+        "xargs -J{} bd -C {} status",
+        "xargs bd -C",
+    ]
+
+    BLOCKED_GROUPED_VALUE_FLAG_COMMANDS = [
+        # Grouped short flags with separate dynamic values emit a split-cluster message
+        'bd -qC "$dir" list',
+        'bd -qR "$rem" status',
+        'bd -qR "$rem" --help',
+        'bd migrate -qR "$rem" --inspect',
+        'bd migrate -qC "$dir" --inspect',
+        'bd migrate -qR "$rem" --help',
     ]
 
     BLOCKED_MIGRATE_COMMANDS = [
@@ -880,13 +902,24 @@ class TestGuardHook(HookTestBase):
         "bd migrate -R $rem --help",
         'bd migrate "$option" --help schema',
         'bd migrate "$option" -h schema',
+        "bd migrate --help --help=false schema",
+        "bd migrate -h -h=false schema",
+        "bd --help --help=false migrate schema",
+        "bd migrate --help --help=false --force",
+        'bd migrate --help "$option" schema',
+        'bd migrate --help schema "$flag"',
+        'bd --help "$flag" edit abh-1',
+        'bd "$opt" --help edit abh-1',
         # Cobra's 2-char routing rule leaves words after grouped value clusters eligible as subcommands
-        'bd -qR "$rem" status',
         "bd -qR migrate schema personal",
+        'bd -qC "$dir" migrate schema',
         "bd migrate -qR schema personal",
         "bd migrate -qC schema /tmp",
         "bd migrate -qR schema --help",
-        'bd migrate -qR "$rem" --inspect',
+        "bd migrate -qC --actor foo schema --actor --help -C .",
+        "bd -qC --actor foo migrate schema --actor --help -C .",
+        r"find . -exec bd {} \;",
+        r"find . -exec bd migrate {} \;",
     ]
 
     ALLOWED_COMMANDS = [
@@ -1021,6 +1054,20 @@ class TestGuardHook(HookTestBase):
         'bd --remote "$rem" status',
         'bd --remote="$rem" status',
         "bd -qR edit personal --help",
+        "bd -qC --actor abh-1 edit --help",
+        "bd migrate -qC -q schema --help",
+        "bd migrate -qC --actor foo hooks --help",
+        "bd migrate -qC --actor foo schema --help",
+        "bd edit --help=false --help abh-1",
+        "bd migrate --help=false --help schema",
+        'bd edit --help -- "$flag"',
+        'bd migrate --help -- "$action"',
+        r"find . -exec bd -C {} status \;",
+        r"find . -exec bd -C '{}' status \;",
+        r"find . -execdir bd -C {} status \;",
+        "xargs -I{} bd -C {} status",
+        "xargs -i bd -C {} status",
+        "xargs --replace={} bd -R {} status",
         "bd -R '{personal,edit}' status",
         'bd -R "{personal,edit}" status',
         'bd -R "${email:-a@b.com}" status',
@@ -1064,6 +1111,18 @@ class TestGuardHook(HookTestBase):
                 )
                 self.assertEqual(res.returncode, 2, f"expected exit 2 for: {cmd}")
                 self.assertIn("Quote the flag value", res.stderr)
+                self.assertNotIn("back up", res.stderr)
+                self.assertEqual(res.stdout, "")
+
+    def test_auggie_blocks_grouped_value_flag_commands(self) -> None:
+        for cmd in self.BLOCKED_GROUPED_VALUE_FLAG_COMMANDS:
+            with self.subTest(cmd=cmd):
+                res = self.run_hook(
+                    GUARD_SH,
+                    payload={"tool_name": "bash", "tool_input": {"command": cmd}},
+                )
+                self.assertEqual(res.returncode, 2, f"expected exit 2 for: {cmd}")
+                self.assertIn("Split the short-flag cluster", res.stderr)
                 self.assertNotIn("back up", res.stderr)
                 self.assertEqual(res.stdout, "")
 
@@ -1123,6 +1182,16 @@ class TestGuardHook(HookTestBase):
         data_flag = json.loads(res_deny_flag.stdout)
         self.assertEqual(data_flag["decision"], "deny")
         self.assertIn("Quote the flag value", data_flag["reason"])
+
+        res_deny_grouped = self.run_hook(
+            GUARD_SH,
+            args=["--agent", "antigravity"],
+            payload={"toolCall": {"name": "run_command", "args": {"CommandLine": 'bd -qR "$rem" status'}}},
+        )
+        self.assertEqual(res_deny_grouped.returncode, 0)
+        data_grouped = json.loads(res_deny_grouped.stdout)
+        self.assertEqual(data_grouped["decision"], "deny")
+        self.assertIn("Split the short-flag cluster", data_grouped["reason"])
 
         # Critical: allow MUST emit empty stdout, NOT `{"decision": "allow"}`!
         res_allow = self.run_hook(

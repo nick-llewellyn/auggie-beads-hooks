@@ -54,6 +54,8 @@ SHELL_TOOL_NAMES = {"bash", "launch-process", "run_command"}
 BD_VALUE_FLAGS = {
     "-C",
     "--directory",
+    "-R",
+    "--remote",
     "--db",
     "--database",
     "--actor",
@@ -61,7 +63,7 @@ BD_VALUE_FLAGS = {
     "--format",
     "--mem-profile",
 }
-BD_SHORT_VALUE_FLAGS = frozenset({"C"})
+BD_SHORT_VALUE_FLAGS = frozenset({"C", "R"})
 BD_BOOL_FLAGS = {
     "-q",
     "--quiet",
@@ -201,6 +203,9 @@ def _bounded_timeout(op_timeout: float, deadline: float) -> float:
 def clean_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env.pop("CDPATH", None)
+    # Beads 1.5+ orchestrator safeguard: ignore ambient BD_REMOTE / user
+    # default personal remotes so workspace hooks always target the local store.
+    env["BD_NO_PERSONAL_REMOTES"] = "1"
     if extra:
         env.update(extra)
     return env
@@ -238,12 +243,12 @@ def read_event_json() -> dict[str, Any]:
 
 
 def holds_store(beads_dir: Path) -> bool:
-    """Return True if `beads_dir` holds Beads project files (matches bd 1.3.4)."""
+    """Return True if `beads_dir` holds Beads project files (matches bd 1.5.1 local store layouts)."""
     if not beads_dir.is_dir():
         return False
-    for marker in ("metadata.json", "config.yaml", "dolt", "embeddeddolt", "redirect"):
+    for marker in ("metadata.json", "config.yaml", "dolt", "embeddeddolt", "proxieddb", "redirect"):
         p = beads_dir / marker
-        if marker in {"dolt", "embeddeddolt"}:
+        if marker in {"dolt", "embeddeddolt", "proxieddb"}:
             if p.is_dir():
                 return True
         elif marker == "redirect":
@@ -1001,10 +1006,10 @@ def _is_help_long_flag(text: str) -> bool:
 
 
 def _consume_bd_short_cluster(flag_text: str) -> tuple[bool, bool]:
-    """Parse a grouped `bd` short-flag token like `-qC`, `-qC/tmp/repo`, or `-h=false`.
+    """Parse a grouped `bd` short-flag token like `-qC`, `-qC/tmp/repo`, `-qR`, or `-h=false`.
 
     Returns `(saw_help, takes_separate_value)`. `-h` only counts as help when it
-    appears before any value-taking short flag (`-C`) and is not explicitly false.
+    appears before any value-taking short flag (`-C`, `-R`) and is not explicitly false.
     """
     chars = flag_text[1:]
     for i, ch in enumerate(chars):

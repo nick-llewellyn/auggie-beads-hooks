@@ -43,6 +43,11 @@ cwd = os.getcwd()
 with log_path.open("a", encoding="utf-8") as f:
     f.write(f"{{cwd}}|{{' '.join(args)}}\\n")
 
+if os.environ.get("BD_REQUIRE_NO_PERSONAL_REMOTES") == "1":
+    if os.environ.get("BD_NO_PERSONAL_REMOTES") != "1":
+        sys.stderr.write("missing BD_NO_PERSONAL_REMOTES=1\\n")
+        sys.exit(2)
+
 if not args:
     sys.exit(0)
 
@@ -56,7 +61,7 @@ def find_store(start: Path):
     while True:
         cand = cur / ".beads"
         if cand.is_dir():
-            if any((cand / m).exists() for m in ("metadata.json", "config.yaml", "dolt", "embeddeddolt", "redirect")):
+            if any((cand / m).exists() for m in ("metadata.json", "config.yaml", "dolt", "embeddeddolt", "proxieddb", "redirect")):
                 return cand
         if (cur / ".git").exists():
             # Support linked git worktrees (.git file pointing to main repo)
@@ -560,6 +565,34 @@ class TestPrimeHook(HookTestBase):
         self.assertIn("bd dolt remote list", res_sync.stderr)
         self.assertIn(str(ws), res_sync.stderr)
 
+    def test_sets_bd_no_personal_remotes_and_recognizes_proxieddb_store(self) -> None:
+        ws = self.tmp / "proxied-repo"
+        (ws / ".beads" / "proxieddb").mkdir(parents=True)
+        res_prime = self.run_hook(
+            PRIME_SH,
+            payload={"workspace_roots": [str(ws)]},
+            extra_env={
+                "BD_REMOTE": "personal",
+                "BD_NO_PERSONAL_REMOTES": "0",
+                "BD_REQUIRE_NO_PERSONAL_REMOTES": "1",
+            },
+        )
+        self.assertEqual(res_prime.returncode, 0)
+        self.assertIn("PRIMED-CONTEXT", res_prime.stdout)
+        self.assertNotIn("missing BD_NO_PERSONAL_REMOTES=1", res_prime.stdout)
+
+        res_sync = self.run_hook(
+            SYNC_SH,
+            payload={"hook_event_name": "Stop", "workspace_roots": [str(ws)]},
+            extra_env={
+                "BD_REMOTE": "personal",
+                "BD_NO_PERSONAL_REMOTES": "0",
+                "BD_REQUIRE_NO_PERSONAL_REMOTES": "1",
+            },
+        )
+        self.assertEqual(res_sync.returncode, 0)
+        self.assertEqual(res_sync.stderr, "")
+
 
 class TestGuardHook(HookTestBase):
     BLOCKED_COMMANDS = [
@@ -624,6 +657,15 @@ class TestGuardHook(HookTestBase):
         "env - /path/to/bd edit abh-1",
         "exec -la probe bd edit abh-1",
         "/usr/bin/time -f %e bd edit abh-1",
+        # bd 1.5+ global -R / --remote value flag
+        "bd -R personal edit abh-1",
+        "bd -Rpersonal edit abh-1",
+        "bd -qR personal edit abh-1",
+        "bd -qRpersonal edit abh-1",
+        "bd -qRh edit abh-1",
+        "bd --remote personal edit abh-1",
+        "bd --remote=personal edit abh-1",
+        "bd -qR >/dev/null personal edit abh-1",
     ]
 
     BLOCKED_MIGRATE_COMMANDS = [
@@ -761,6 +803,18 @@ class TestGuardHook(HookTestBase):
         "bd --force migrate",
         "set -a; (( ${BD_ALLOW_MIGRATE:=1} )); bd status",
         "cat <<EOF\n$(( ${BD_ALLOW_MIGRATE:=1} ))\nEOF",
+        # bd 1.5+ global -R / --remote value flag
+        "bd -R personal migrate schema",
+        "bd -Rpersonal migrate schema",
+        "bd -qR personal migrate schema",
+        "bd -qRh migrate schema",
+        "bd --remote personal migrate schema",
+        "bd --remote=personal migrate --force",
+        "bd migrate -R personal schema",
+        "bd migrate -qR personal schema",
+        "bd migrate -qRh schema",
+        "bd -qR >/dev/null personal migrate schema",
+        "bd migrate -qR >/dev/null personal schema",
     ]
 
     ALLOWED_COMMANDS = [
@@ -877,6 +931,13 @@ class TestGuardHook(HookTestBase):
         "/usr/bin/time -f %e bd status",
         "bd --force=false migrate",
         "echo ok | xargs -i echo {}",
+        # bd 1.5+ global -R / --remote allowed counter-cases
+        "bd -R personal status",
+        "bd --remote personal show abh-1",
+        "bd -qhR personal migrate schema",
+        "bd migrate -R personal --inspect",
+        'bd migrate -R "$rem" --inspect',
+        "bd migrate -qhR personal schema",
     ]
 
     def test_auggie_blocks_interactive_bd_edit(self) -> None:

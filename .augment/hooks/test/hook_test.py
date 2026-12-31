@@ -673,6 +673,15 @@ class TestGuardHook(HookTestBase):
         'bd edit -R"$rem" --help',
         "bd edit -R {p,--} --help",
         "bd edit $x --help",
+        'bd edit "$opt" --help abh-1',
+        'bd edit --"$flag" --help abh-1',
+        'bd edit -"$f" --help abh-1',
+        "bd edit -R $- --help",
+        'bd edit -R"$-" --help',
+        "bd -qR edit personal abh-1",
+        "bd -qC edit /tmp abh-1",
+        "bd -qR edit --help",
+        "bd -qC edit --help abh-1",
     ]
 
     BLOCKED_AMBIGUOUS_FLAG_COMMANDS = [
@@ -683,10 +692,14 @@ class TestGuardHook(HookTestBase):
         "bd -R $rem abh-1",
         "bd --remote $rem abh-1",
         "bd -qR $rem abh-1",
+        "bd -R $- personal edit abh-1",
+        'bd -R"$-" personal edit abh-1',
         "bd -R$rem abh-1",
         "bd -R{personal,edit} abh-1",
         "bd --remote=$rem abh-1",
         "bd --remote={personal,edit} abh-1",
+        "bd --force=$x",
+        "bd --force={1,migrate}",
         'bd -R "$@" abh-1',
         'bd -R "${remotes[@]}" abh-1',
         'bd -R "${!ref}" abh-1',
@@ -855,6 +868,8 @@ class TestGuardHook(HookTestBase):
         "bd migrate -R $rem",
         "bd migrate --remote $rem",
         "bd migrate -qR $rem",
+        "bd migrate -R $- personal schema",
+        'bd migrate -R"$-" personal schema',
         "bd migrate -R$rem",
         "bd migrate --remote=$rem",
         'bd migrate -R "$@"',
@@ -863,6 +878,15 @@ class TestGuardHook(HookTestBase):
         'bd migrate -qR"$rem" personal schema',
         'bd migrate -R"$rem" --help schema',
         "bd migrate -R $rem --help",
+        'bd migrate "$option" --help schema',
+        'bd migrate "$option" -h schema',
+        # Cobra's 2-char routing rule leaves words after grouped value clusters eligible as subcommands
+        'bd -qR "$rem" status',
+        "bd -qR migrate schema personal",
+        "bd migrate -qR schema personal",
+        "bd migrate -qC schema /tmp",
+        "bd migrate -qR schema --help",
+        'bd migrate -qR "$rem" --inspect',
     ]
 
     ALLOWED_COMMANDS = [
@@ -985,14 +1009,18 @@ class TestGuardHook(HookTestBase):
         "bd -qhR personal migrate schema",
         "bd migrate -R personal --inspect",
         'bd migrate -R "$rem" --inspect',
+        'bd migrate -q -R "$rem" --inspect',
         'bd migrate --remote "$rem" --inspect',
-        'bd migrate -qR "$rem" --inspect',
         'bd migrate --remote="$rem" --inspect',
         "bd migrate -qhR personal schema",
+        "bd migrate -qC /tmp/repo --help",
+        "bd migrate -qR schema personal --help",
         'bd -R "$rem" status',
+        'bd -R "$-" status',
+        'bd -q -R "$rem" status',
         'bd --remote "$rem" status',
-        'bd -qR "$rem" status',
         'bd --remote="$rem" status',
+        "bd -qR edit personal --help",
         "bd -R '{personal,edit}' status",
         'bd -R "{personal,edit}" status',
         'bd -R "${email:-a@b.com}" status',
@@ -1109,10 +1137,12 @@ class TestGuardHook(HookTestBase):
         deep_parens = ("(" * 500) + "bd migrate schema" + (")" * 500)
         deep_subst = ("echo $(" * 20) + "bd migrate schema" + (")" * 20)
         deep_eval = "eval " * 10 + "'bd migrate schema'"
+        deep_clusters = "bd " + "-qR " * 10 + "status"
         for label, cmd in (
             ("deep_parens", deep_parens),
             ("deep_subst", deep_subst),
             ("deep_eval", deep_eval),
+            ("deep_clusters", deep_clusters),
         ):
             with self.subTest(case=label):
                 res = self.run_hook(

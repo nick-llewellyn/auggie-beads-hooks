@@ -29,6 +29,9 @@ from shell_tokens import (
     ShellOp,
     ShellSegment,
     Token,
+    _read_arith_expansion,
+    _read_backtick,
+    _read_paren_subst,
     tokenize_shell_units,
 )
 
@@ -49,11 +52,12 @@ DEFAULT_PROBE_TIMEOUT_S = 4.0
 
 SHELL_TOOL_NAMES = {"bash", "launch-process", "run_command"}
 
-# Global flags accepted by `bd` before a subcommand, split by whether they take
-# a separate value argument.
+# Global flags accepted by `bd` before a subcommand that take a separate value argument.
 BD_VALUE_FLAGS = {
     "-C",
     "--directory",
+    "-R",
+    "--remote",
     "--db",
     "--database",
     "--actor",
@@ -61,20 +65,7 @@ BD_VALUE_FLAGS = {
     "--format",
     "--mem-profile",
 }
-BD_SHORT_VALUE_FLAGS = frozenset({"C"})
-BD_BOOL_FLAGS = {
-    "-q",
-    "--quiet",
-    "-v",
-    "--verbose",
-    "--json",
-    "--no-color",
-    "--readonly",
-    "--sandbox",
-    "--global",
-    "--ignore-schema-skew",
-    "--cpu-profile",
-}
+BD_SHORT_VALUE_FLAGS = frozenset({"C", "R"})
 
 WRAPPER_VALUE_FLAGS: dict[str, set[str]] = {
     "doas": {"-C", "-a", "-u"},
@@ -142,6 +133,10 @@ ARITH_MIGRATE_ASSIGN_RE = re.compile(
 PARAM_MIGRATE_ASSIGN_RE = re.compile(
     r"\$\{(?:BD_ALLOW_MIGRATE|BD_ALLOW_REMOTE_MIGRATE):?=([^}]+)\}"
 )
+DQ_MULTIWORD_PARAM_RE = re.compile(
+    r"^(?:!|@(?![A-Za-z0-9_])|[A-Za-z_][A-Za-z0-9_]*\[@\])"
+)
+DYNAMIC_DOLLAR_NEXT = frozenset("_@*#?$!-{(")
 
 MAX_GUARD_DEPTH = 6
 MAX_GUARD_PARENS = 64
@@ -162,6 +157,19 @@ BD_GUARD_LIMIT_BLOCK_MESSAGE = (
     "beads: command nesting exceeded guard analysis limits and could not be verified safe "
     "against 'bd edit' or unconsented schema migrations. Simplify the command or ask the "
     "operator to run it manually."
+)
+
+BD_AMBIGUOUS_FLAG_BLOCK_MESSAGE = (
+    "beads: unquoted or dynamic flag expansion before the 'bd' subcommand could not "
+    "be verified safe against 'bd edit' or schema migrations. Quote the flag value "
+    '(e.g. `bd -C "$dir" ...`) or use a literal flag instead.'
+)
+
+BD_GROUPED_VALUE_FLAG_BLOCK_MESSAGE = (
+    "beads: grouped short flag with a separate dynamic argument (such as '-qC' or '-qR') "
+    "is routed differently by 'bd' than separate flags and could not be verified safe "
+    "against 'bd edit' or schema migrations. Split the short-flag cluster "
+    '(e.g. `bd -q -C "$dir" ...` or `bd -q -R "$rem" ...`) instead.'
 )
 
 
@@ -201,6 +209,9 @@ def _bounded_timeout(op_timeout: float, deadline: float) -> float:
 def clean_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env.pop("CDPATH", None)
+    # Beads 1.5+ orchestrator safeguard: ignore ambient BD_REMOTE / user
+    # default personal remotes so workspace hooks always target the local store.
+    env["BD_NO_PERSONAL_REMOTES"] = "1"
     if extra:
         env.update(extra)
     return env
@@ -238,7 +249,7 @@ def read_event_json() -> dict[str, Any]:
 
 
 def holds_store(beads_dir: Path) -> bool:
-    """Return True if `beads_dir` holds Beads project files (matches bd 1.3.4)."""
+    """Return True if `beads_dir` holds Beads project files (matches bd 1.5.1)."""
     if not beads_dir.is_dir():
         return False
     for marker in ("metadata.json", "config.yaml", "dolt", "embeddeddolt", "redirect"):
@@ -827,26 +838,32 @@ def _token_parts(tok: Token) -> tuple[tuple[str, str], ...]:
     return ((tok.text, "s" if tok.quoted else "u"),)
 
 
+def _chunk_has_dynamic_expansion(chunk: str) -> bool:
+    """Return True if `chunk` contains an unescaped backtick or `$` parameter/command expansion."""
+    i = 0
+    n = len(chunk)
+    while i < n:
+        ch = chunk[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "`":
+            return True
+        if ch == "$" and i + 1 < n:
+            nxt = chunk[i + 1]
+            if nxt.isalnum() or nxt in DYNAMIC_DOLLAR_NEXT:
+                return True
+        i += 1
+    return False
+
+
 def _token_has_dynamic_expansion(tok: Token) -> bool:
     """Return True if `tok` contains an unescaped parameter/command expansion."""
-    for chunk, mode in _token_parts(tok):
-        if mode not in {"u", "d"}:
-            continue
-        i = 0
-        n = len(chunk)
-        while i < n:
-            ch = chunk[i]
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == "`":
-                return True
-            if ch == "$" and i + 1 < n:
-                nxt = chunk[i + 1]
-                if nxt.isalnum() or nxt in "_@*#?$!{(":
-                    return True
-            i += 1
-    return False
+    return any(
+        _chunk_has_dynamic_expansion(chunk)
+        for chunk, mode in _token_parts(tok)
+        if mode in {"u", "d"}
+    )
 
 
 def _token_has_unquoted_glob(tok: Token) -> bool:
@@ -864,6 +881,20 @@ def _token_has_unquoted_glob(tok: Token) -> bool:
             if ch in "*?[":
                 return True
             i += 1
+    return False
+
+
+def _has_unquoted_brace_span(text: str) -> bool:
+    """Return True if `text` contains a balanced `{...,...}` or `{... .. ...}` brace span."""
+    stack: list[int] = []
+    for idx, ch in enumerate(text):
+        if ch == "{":
+            stack.append(idx)
+        elif ch == "}" and stack:
+            start = stack.pop()
+            inner = text[start + 1 : idx]
+            if "," in inner or ".." in inner:
+                return True
     return False
 
 
@@ -885,15 +916,57 @@ def _token_has_unquoted_brace(tok: Token) -> bool:
                 continue
             buf.append(ch)
             i += 1
-    unquoted = "".join(buf)
-    start = unquoted.find("{")
-    if start < 0:
-        return False
-    end = unquoted.find("}", start + 1)
-    if end < 0:
-        return False
-    inner = unquoted[start + 1 : end]
-    return "," in inner or ".." in inner
+    return _has_unquoted_brace_span("".join(buf))
+
+
+def _double_quoted_has_multiword_expansion(chunk: str) -> bool:
+    """Return True if a double-quoted chunk contains `$@`, `${!ref}`, or array `[@]` expansion.
+
+    Skips nested `$(...)`, `$((...))`, and backtick substitution bodies because an
+    outer quoted substitution always produces a single argument and its body is
+    analyzed separately via `ShellSegment.substitutions`.
+    """
+    i = 0
+    n = len(chunk)
+    while i < n:
+        ch = chunk[i]
+        if ch == "\\" and i + 1 < n and chunk[i + 1] in {'"', "\\", "$", "`"}:
+            i += 2
+            continue
+        if ch == "`":
+            _, i = _read_backtick(chunk, i)
+            continue
+        if ch == "$" and i + 1 < n:
+            nxt = chunk[i + 1]
+            if nxt == "(":
+                if chunk.startswith("$((", i):
+                    _, i, _ = _read_arith_expansion(chunk, i)
+                else:
+                    _, i = _read_paren_subst(chunk, i)
+                continue
+            if nxt == "@":
+                return True
+            if nxt == "{":
+                end = chunk.find("}", i + 2)
+                inner = chunk[i + 2 : end] if end >= 0 else chunk[i + 2 :]
+                if DQ_MULTIWORD_PARAM_RE.match(inner):
+                    return True
+                i += 2
+                continue
+        i += 1
+    return False
+
+
+def _token_can_change_argc(tok: Token) -> bool:
+    """Return True if shell expansion of `tok` can produce 0 or 2+ arguments."""
+    if _token_has_unquoted_glob(tok) or _token_has_unquoted_brace(tok):
+        return True
+    for chunk, mode in _token_parts(tok):
+        if mode == "u" and _chunk_has_dynamic_expansion(chunk):
+            return True
+        if mode == "d" and _double_quoted_has_multiword_expansion(chunk):
+            return True
+    return False
 
 
 def _token_is_unresolved(tok: Token) -> bool:
@@ -956,12 +1029,20 @@ def _heredoc_has_migrate_assign(body: str) -> bool:
     return False
 
 
-def _substitute_placeholder_token(tok: Token, placeholder: str, dyn_var: str) -> Token:
-    """Replace `placeholder` inside `tok` with `dyn_var`, preserving surrounding literal text."""
+def _substitute_placeholder_token(
+    tok: Token, placeholder: str, dyn_var: str, *, single_arg: bool = False
+) -> Token:
+    """Replace `placeholder` inside `tok` with `dyn_var`, preserving surrounding literal text.
+
+    When `single_arg` is True (e.g. semicolon-terminated `find -exec ... \\;` or `xargs -I`/`-i`),
+    the substituted placeholder is modeled in double-quoted (`"d"`) mode so it remains unresolved
+    while producing exactly one argument without shell word-splitting or globbing.
+    """
     if placeholder not in tok.text:
         return tok
+    sub_mode = "d" if single_arg else "u"
     if tok.text == placeholder:
-        return Token(dyn_var, quoted=False, parts=((dyn_var, "u"),))
+        return Token(dyn_var, quoted=single_arg, parts=((dyn_var, sub_mode),))
     new_parts: list[tuple[str, str]] = []
     for chunk, mode in _token_parts(tok):
         if placeholder in chunk:
@@ -970,10 +1051,14 @@ def _substitute_placeholder_token(tok: Token, placeholder: str, dyn_var: str) ->
                 if piece:
                     new_parts.append((piece, mode))
                 if idx_p + 1 < len(pieces):
-                    new_parts.append((dyn_var, "u"))
+                    new_parts.append((dyn_var, sub_mode))
         elif chunk:
             new_parts.append((chunk, mode))
-    return Token(tok.text.replace(placeholder, dyn_var), quoted=False, parts=tuple(new_parts))
+    return Token(
+        tok.text.replace(placeholder, dyn_var),
+        quoted=tok.quoted and single_arg,
+        parts=tuple(new_parts),
+    )
 
 
 def _assign_sets_migrate_var(tok: Token) -> bool:
@@ -992,54 +1077,329 @@ def _is_pflag_bool_true(val: str) -> bool:
     return val.strip().lower() in {"1", "t", "true"}
 
 
-def _is_help_long_flag(text: str) -> bool:
+def _parse_help_long_flag(text: str) -> bool | None:
+    """Return True for truthy `--help`, False for falsy `--help=...`, else None."""
     if text == "--help":
         return True
     if text.startswith("--help="):
         return _is_pflag_bool_true(text.split("=", 1)[1])
-    return False
+    return None
 
 
-def _consume_bd_short_cluster(flag_text: str) -> tuple[bool, bool]:
-    """Parse a grouped `bd` short-flag token like `-qC`, `-qC/tmp/repo`, or `-h=false`.
+def _consume_bd_short_cluster(flag_text: str) -> tuple[bool | None, bool]:
+    """Parse a grouped `bd` short-flag token like `-qC`, `-qC/tmp/repo`, `-qhC`, or `-hh=false`.
 
-    Returns `(saw_help, takes_separate_value)`. `-h` only counts as help when it
-    appears before any value-taking short flag (`-C`) and is not explicitly false.
+    Returns `(help_state, takes_separate_value)` where `help_state` is the last-value-wins
+    boolean set by `-h` before any value-taking short flag (`-C`, `-R`), or `None` if no
+    `-h` appeared before a value flag.
     """
     chars = flag_text[1:]
+    help_state: bool | None = None
     for i, ch in enumerate(chars):
         if ch == "h":
             rest_after = chars[i + 1 :]
             if rest_after.startswith("="):
                 return _is_pflag_bool_true(rest_after[1:]), False
-            return True, False
+            help_state = True
+            continue
         if ch in BD_SHORT_VALUE_FLAGS:
-            return False, (i + 1 == len(chars))
+            return help_state, (i + 1 == len(chars))
         if i + 1 < len(chars) and chars[i + 1] == "=":
-            return False, False
-    return False, False
+            return help_state, False
+        if not ch.isalpha():
+            return help_state, False
+    return help_state, False
 
 
-def _has_help_flag(rest: list[Token]) -> bool:
-    """Return True if truthy `-h` or `--help` appears in `rest` (already redir-free) before `--`."""
+def _is_safe_attached_bd_value_flag(tok: Token) -> bool:
+    """Return True if `tok` is a long `bd` value flag (`--flag=val`) with fixed-argc value.
+
+    Short-attached dynamic values like `-R"$rem"` are intentionally rejected because
+    an empty `$rem` collapses the token to bare `-R`, consuming the next word.
+    """
+    if _token_can_change_argc(tok):
+        return False
+    return tok.text.startswith("--") and "=" in tok.text and tok.text.split("=", 1)[0] in BD_VALUE_FLAGS
+
+
+def _scan_bd_pflag_args(args: list[Token]) -> tuple[bool, bool, str | None, bool]:
+    """Scan `bd` subcommand args in pflag order.
+
+    Returns `(help_trusted, saw_force, first_pos, saw_unresolved)`:
+    - `help_trusted`: True iff last-value-wins `-h`/`--help` before `--` is True and no
+      unresolved token before `--` (except safe `--flag=val` or fixed-argc values of
+      literal value flags) could disable or consume it.
+    - `saw_force`: True iff a non-falsy `--force` / `--force=...` appears before `--`.
+    - `first_pos`: first positional argument text (or None).
+    - `saw_unresolved`: True iff any unresolved token (other than safe attached/separate
+      value-flag values) appears anywhere in `args`.
+    """
+    help_enabled = False
+    saw_force = False
+    saw_unresolved = False
+    saw_unresolved_before_dd = False
+    after_dd = False
+    first_pos: str | None = None
+
     k = 0
-    while k < len(rest):
-        tok = rest[k]
+    while k < len(args):
+        tok = args[k]
+        if not after_dd and tok.text == "--":
+            after_dd = True
+            k += 1
+            continue
+        if not after_dd:
+            help_val = _parse_help_long_flag(tok.text)
+            if help_val is not None:
+                if _token_can_change_argc(tok):
+                    saw_unresolved = True
+                    saw_unresolved_before_dd = True
+                else:
+                    help_enabled = help_val
+                k += 1
+                continue
+            if tok.text == "--force":
+                saw_force = True
+                k += 1
+                continue
+            if tok.text.startswith("--force="):
+                val = tok.text.split("=", 1)[1].strip().lower()
+                if val not in {"false", "0", "f"}:
+                    saw_force = True
+                if _token_can_change_argc(tok):
+                    saw_unresolved = True
+                    saw_unresolved_before_dd = True
+                k += 1
+                continue
+            if tok.text in BD_VALUE_FLAGS:
+                if k + 1 < len(args) and _token_can_change_argc(args[k + 1]):
+                    saw_unresolved = True
+                    saw_unresolved_before_dd = True
+                k += 2
+                continue
+            if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+                if _token_is_unresolved(tok):
+                    saw_unresolved = True
+                    saw_unresolved_before_dd = True
+                    k += 1
+                    continue
+                h_val, takes_val = _consume_bd_short_cluster(tok.text)
+                if h_val is not None:
+                    help_enabled = h_val
+                if takes_val:
+                    if k + 1 < len(args) and _token_can_change_argc(args[k + 1]):
+                        saw_unresolved = True
+                        saw_unresolved_before_dd = True
+                    k += 2
+                    continue
+                k += 1
+                continue
+            if tok.text.startswith("-"):
+                if _token_is_unresolved(tok) and not _is_safe_attached_bd_value_flag(tok):
+                    saw_unresolved = True
+                    saw_unresolved_before_dd = True
+                k += 1
+                continue
+        if _token_is_unresolved(tok):
+            saw_unresolved = True
+            if not after_dd:
+                saw_unresolved_before_dd = True
+        if first_pos is None:
+            first_pos = tok.text
+        k += 1
+
+    return help_enabled and not saw_unresolved_before_dd, saw_force, first_pos, saw_unresolved
+
+
+def _eval_bd_migrate_pflag(
+    args: list[Token],
+    *,
+    routed_subcmd: Token | None,
+    via_grouped_cluster: bool = False,
+) -> str | None:
+    """Evaluate `bd migrate` flags in exact pflag order after Cobra strips `routed_subcmd`."""
+    help_trusted, saw_force, first_pos, saw_unresolved = _scan_bd_pflag_args(args)
+    subcmd_unresolved = routed_subcmd is not None and _token_is_unresolved(routed_subcmd)
+    if routed_subcmd is not None:
+        first_pos = routed_subcmd.text
+    if help_trusted and not subcmd_unresolved:
+        return None
+    if first_pos == "schema" or saw_force or saw_unresolved:
+        return BD_MIGRATE_BLOCK_MESSAGE
+    if subcmd_unresolved:
+        return BD_GROUPED_VALUE_FLAG_BLOCK_MESSAGE if via_grouped_cluster else BD_MIGRATE_BLOCK_MESSAGE
+    return None
+
+
+def _check_bd_migrate_args(
+    args: list[Token],
+    *,
+    start_idx: int = 0,
+    via_grouped_cluster: bool = False,
+    branch_depth: int = 0,
+) -> str | None:
+    """Find candidate `bd migrate` subcommands (Cobra + pflag) and evaluate in original arg order."""
+    k = start_idx
+    n = len(args)
+    deferred_reason: str | None = None
+    while k < n:
+        tok = args[k]
         if tok.text == "--":
-            return False
-        if _is_help_long_flag(tok.text):
-            return True
+            break
         if tok.text in BD_VALUE_FLAGS:
             k += 2
             continue
         if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
-            saw_h, takes_val = _consume_bd_short_cluster(tok.text)
-            if saw_h:
-                return True
-            k += 2 if takes_val else 1
+            if _token_is_unresolved(tok):
+                break
+            _h_val, takes_val = _consume_bd_short_cluster(tok.text)
+            if takes_val:
+                # Cobra's stripFlags only skips values for 2-character short flags (`-C`, `-R`),
+                # so grouped clusters (`-qC`, `-qR`) leave the next word eligible as a subcommand.
+                if len(tok.text) > 2 and k + 1 < n:
+                    if branch_depth >= MAX_GUARD_DEPTH:
+                        return BD_GUARD_LIMIT_BLOCK_MESSAGE
+                    no_skip_reason = _check_bd_migrate_args(
+                        args,
+                        start_idx=k + 1,
+                        via_grouped_cluster=True,
+                        branch_depth=branch_depth + 1,
+                    )
+                    if no_skip_reason is not None:
+                        if no_skip_reason != BD_GROUPED_VALUE_FLAG_BLOCK_MESSAGE:
+                            return no_skip_reason
+                        if deferred_reason is None:
+                            deferred_reason = no_skip_reason
+                k += 2
+                continue
+            k += 1
             continue
-        k += 1
-    return False
+        if tok.text.startswith("-"):
+            k += 1
+            continue
+        # Remove only the routed subcommand token so remaining flags preserve Cobra's exact order.
+        reason = _eval_bd_migrate_pflag(
+            args[:k] + args[k + 1 :],
+            routed_subcmd=tok,
+            via_grouped_cluster=via_grouped_cluster,
+        )
+        return reason if reason is not None else deferred_reason
+
+    reason = _eval_bd_migrate_pflag(
+        args,
+        routed_subcmd=None,
+        via_grouped_cluster=via_grouped_cluster,
+    )
+    return reason if reason is not None else deferred_reason
+
+
+def _check_bd_invocation(
+    args: list[Token],
+    *,
+    is_known_bd: bool,
+    can_be_bd_glob: bool,
+    start_idx: int = 0,
+    via_grouped_cluster: bool = False,
+    branch_depth: int = 0,
+) -> str | None:
+    """Walk `bd` global flags, preserve Cobra arg order when stripping the subcommand, and inspect it."""
+    idx = start_idx
+    n = len(args)
+    deferred_reason: str | None = None
+    while idx < n:
+        tok = args[idx]
+        if tok.text == "--":
+            idx += 1
+            break
+        if tok.text in BD_VALUE_FLAGS:
+            if (
+                (is_known_bd or can_be_bd_glob)
+                and idx + 1 < n
+                and _token_can_change_argc(args[idx + 1])
+            ):
+                return BD_AMBIGUOUS_FLAG_BLOCK_MESSAGE
+            idx += 2
+            continue
+        if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
+            if (is_known_bd or can_be_bd_glob) and _token_is_unresolved(tok):
+                return BD_AMBIGUOUS_FLAG_BLOCK_MESSAGE
+            _h_val, takes_val = _consume_bd_short_cluster(tok.text)
+            if takes_val:
+                if (
+                    (is_known_bd or can_be_bd_glob)
+                    and idx + 1 < n
+                    and _token_can_change_argc(args[idx + 1])
+                ):
+                    return BD_AMBIGUOUS_FLAG_BLOCK_MESSAGE
+                # Cobra's stripFlags only skips values for 2-character short flags (`-C`, `-R`),
+                # so grouped clusters (`-qC`, `-qR`) leave the next word eligible as a subcommand.
+                if len(tok.text) > 2 and idx + 1 < n:
+                    if branch_depth >= MAX_GUARD_DEPTH:
+                        return BD_GUARD_LIMIT_BLOCK_MESSAGE
+                    no_skip_reason = _check_bd_invocation(
+                        args,
+                        is_known_bd=is_known_bd,
+                        can_be_bd_glob=can_be_bd_glob,
+                        start_idx=idx + 1,
+                        via_grouped_cluster=True,
+                        branch_depth=branch_depth + 1,
+                    )
+                    if no_skip_reason is not None:
+                        if no_skip_reason != BD_GROUPED_VALUE_FLAG_BLOCK_MESSAGE:
+                            return no_skip_reason
+                        if deferred_reason is None:
+                            deferred_reason = no_skip_reason
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if tok.text.startswith("-"):
+            if (
+                (is_known_bd or can_be_bd_glob)
+                and _token_is_unresolved(tok)
+                and not _is_safe_attached_bd_value_flag(tok)
+            ):
+                return BD_AMBIGUOUS_FLAG_BLOCK_MESSAGE
+            idx += 1
+            continue
+        break
+
+    if idx >= n:
+        return deferred_reason
+
+    subcmd_tok = args[idx]
+    subcmd = subcmd_tok.text
+    # Preserve Cobra's exact original argument order by removing only the routed subcommand token.
+    remaining = args[:idx] + args[idx + 1 :]
+
+    if (is_known_bd or can_be_bd_glob) and _token_is_unresolved(subcmd_tok):
+        # An unresolved subcommand token could disable an earlier `--help` (via `--help=false`)
+        # or consume a following `--help` (via `--actor`), so only trust a lone trailing help flag
+        # when the unresolved token has fixed single-argument arity.
+        if (
+            not via_grouped_cluster
+            and not _token_can_change_argc(subcmd_tok)
+            and idx + 1 < n
+            and len(args) == idx + 2
+            and _scan_bd_pflag_args(args[idx + 1 :])[0]
+        ):
+            return deferred_reason
+        return BD_GROUPED_VALUE_FLAG_BLOCK_MESSAGE if via_grouped_cluster else BD_MIGRATE_BLOCK_MESSAGE
+
+    if subcmd == "edit" and (is_known_bd or can_be_bd_glob):
+        if _scan_bd_pflag_args(remaining)[0]:
+            return deferred_reason
+        return BD_EDIT_BLOCK_MESSAGE
+
+    if subcmd == "migrate":
+        reason = _check_bd_migrate_args(
+            remaining,
+            via_grouped_cluster=via_grouped_cluster,
+            branch_depth=branch_depth,
+        )
+        return reason if reason is not None else deferred_reason
+
+    return deferred_reason
 
 
 def _non_redir_tokens(tokens: list[Token]) -> list[Token]:
@@ -1458,6 +1818,7 @@ def _tokens_guard_reason(
     if base == "xargs":
         xj = 0
         replace_str: str | None = None
+        replace_single_arg = False
         while xj < len(rest_words):
             w = rest_words[xj]
             if w.text == "--":
@@ -1467,10 +1828,12 @@ def _tokens_guard_reason(
                 return None
             if w.text == "--replace":
                 replace_str = "{}"
+                replace_single_arg = True
                 xj += 1
                 continue
             if w.text.startswith("--replace="):
                 replace_str = w.text.split("=", 1)[1] or "{}"
+                replace_single_arg = True
                 xj += 1
                 continue
             if w.text == "--max-lines" or w.text.startswith("--max-lines="):
@@ -1490,6 +1853,7 @@ def _tokens_guard_reason(
                         break
                     if ch == "i":
                         replace_str = flags[fi + 1 :] or "{}"
+                        replace_single_arg = True
                         break
                     if ch in XARGS_SHORT_VAL_FLAGS:
                         fval = (
@@ -1501,6 +1865,7 @@ def _tokens_guard_reason(
                             consumed = 2
                         if ch in {"I", "J"}:
                             replace_str = fval or "{}"
+                            replace_single_arg = ch == "I"
                         break
                 xj += consumed
                 continue
@@ -1510,7 +1875,12 @@ def _tokens_guard_reason(
             return None
         dyn_tok = Token("$xargs_arg", quoted=False, parts=(("$xargs_arg", "u"),))
         if replace_str is not None:
-            probe = [_substitute_placeholder_token(t, replace_str, "$xargs_arg") for t in launched]
+            probe = [
+                _substitute_placeholder_token(
+                    t, replace_str, "$xargs_arg", single_arg=replace_single_arg
+                )
+                for t in launched
+            ]
         else:
             probe = launched + [dyn_tok, dyn_tok]
         return _tokens_guard_reason(probe, depth=depth + 1)
@@ -1522,15 +1892,22 @@ def _tokens_guard_reason(
             w = rest_words[fj]
             if w.text in {"-exec", "-execdir", "-ok", "-okdir"}:
                 fj += 1
-                sub: list[Token] = []
+                raw_sub: list[Token] = []
+                terminator: str | None = None
                 while fj < len(rest_words):
                     t = rest_words[fj]
                     if t.text in {";", "+"}:
+                        terminator = t.text
                         fj += 1
                         break
-                    sub.append(_substitute_placeholder_token(t, "{}", "$find_arg"))
+                    raw_sub.append(t)
                     fj += 1
-                if sub:
+                if raw_sub:
+                    single_arg = terminator == ";"
+                    sub = [
+                        _substitute_placeholder_token(t, "{}", "$find_arg", single_arg=single_arg)
+                        for t in raw_sub
+                    ]
                     reason = _tokens_guard_reason(sub, depth=depth + 1)
                     if reason is not None:
                         return reason
@@ -1592,113 +1969,11 @@ def _tokens_guard_reason(
     if not (is_known_bd or can_be_bd_glob or is_dynamic_cmd):
         return None
 
-    # Walk past `bd` global flags to find the subcommand (preserving pre-subcommand `--force`).
-    pre_force = False
-    idx += 1
-    while idx < n:
-        tok = words[idx]
-        if _is_help_long_flag(tok.text):
-            return None
-        if tok.text == "--":
-            idx += 1
-            break
-        if tok.text == "--force":
-            pre_force = True
-            idx += 1
-            continue
-        if tok.text.startswith("--force="):
-            val = tok.text.split("=", 1)[1].strip().lower()
-            if val not in {"false", "0", "f"}:
-                pre_force = True
-            idx += 1
-            continue
-        if tok.text in BD_VALUE_FLAGS:
-            idx += 2
-            continue
-        if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
-            saw_h, takes_val = _consume_bd_short_cluster(tok.text)
-            if saw_h:
-                return None
-            idx += 2 if takes_val else 1
-            continue
-        if tok.text in BD_BOOL_FLAGS or tok.text.startswith("-"):
-            idx += 1
-            continue
-        break
-
-    if idx >= n:
-        return None
-
-    subcmd_tok = words[idx]
-    subcmd = subcmd_tok.text
-    rest = words[idx + 1 :]
-
-    if (is_known_bd or can_be_bd_glob) and _token_is_unresolved(subcmd_tok):
-        if _has_help_flag(rest):
-            return None
-        return BD_MIGRATE_BLOCK_MESSAGE
-
-    if subcmd == "edit" and (is_known_bd or can_be_bd_glob):
-        if _has_help_flag(rest):
-            return None
-        return BD_EDIT_BLOCK_MESSAGE
-
-    if subcmd == "migrate":
-        saw_help = False
-        saw_force = pre_force
-        saw_unresolved = False
-        after_dd = False
-        first_pos: str | None = None
-        k = 0
-        while k < len(rest):
-            tok = rest[k]
-            if not after_dd and tok.text == "--":
-                after_dd = True
-                k += 1
-                continue
-            if not after_dd:
-                if _is_help_long_flag(tok.text):
-                    saw_help = True
-                    k += 1
-                    continue
-                if tok.text == "--force":
-                    saw_force = True
-                    k += 1
-                    continue
-                if tok.text.startswith("--force="):
-                    val = tok.text.split("=", 1)[1].strip().lower()
-                    if val not in {"false", "0", "f"}:
-                        saw_force = True
-                    k += 1
-                    continue
-                if tok.text in BD_VALUE_FLAGS:
-                    k += 2
-                    continue
-                if tok.text.startswith("-") and not tok.text.startswith("--") and len(tok.text) > 1:
-                    saw_h, takes_val = _consume_bd_short_cluster(tok.text)
-                    if saw_h:
-                        saw_help = True
-                    if _token_is_unresolved(tok):
-                        saw_unresolved = True
-                    k += 2 if takes_val else 1
-                    continue
-                if tok.text.startswith("-"):
-                    if _token_is_unresolved(tok):
-                        saw_unresolved = True
-                    k += 1
-                    continue
-            if _token_is_unresolved(tok):
-                saw_unresolved = True
-            if first_pos is None:
-                first_pos = tok.text
-            k += 1
-        if saw_help:
-            return None
-        if first_pos == "schema" or saw_force or saw_unresolved:
-            return BD_MIGRATE_BLOCK_MESSAGE
-        return None
-
-    return None
+    return _check_bd_invocation(
+        words[idx + 1 :],
+        is_known_bd=is_known_bd,
+        can_be_bd_glob=can_be_bd_glob,
+    )
 
 
 def guard_block_reason(command: str, depth: int = 0) -> str | None:

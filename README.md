@@ -39,7 +39,7 @@ projects need neither a copy of the hooks nor any wiring of their own.
 
 | Tool | Minimum | Tested with |
 | --- | --- | --- |
-| `bd` | 1.3.4 | 1.3.4 |
+| `bd` | 1.3.4 | 1.3.4, 1.5.1 |
 | `python3` | 3.9.6 | 3.9.6, 3.12, 3.14 |
 | `bash` | 3.2 | 3.2.57 (macOS `/bin/bash`), 5.2+ |
 | `git` | any | 2.40+ (`install.sh` release checkout) |
@@ -52,9 +52,11 @@ projects need neither a copy of the hooks nor any wiring of their own.
 
 Every hook discovers stores by running `bd where` from each workspace root
 (`workspace_roots` / `AUGMENT_PROJECT_DIR` / `cwd` for Auggie;
-`workspacePaths` / `cwd` for Antigravity) and verifying that the resolved
-`.beads/` directory contains project files (`metadata.json`, `config.yaml`,
-`dolt/`, `embeddeddolt/`, `redirect`, or a non-backup `*.db`).
+`workspacePaths` / `cwd` for Antigravity) with `BD_NO_PERSONAL_REMOTES=1`
+(so ambient `BD_REMOTE` or user default personal remotes in `bd 1.5+` cannot
+redirect local workspace probes) and verifying that the resolved `.beads/`
+directory contains project files (`metadata.json`, `config.yaml`, `dolt/`,
+`embeddeddolt/`, `redirect`, or a non-backup `*.db`).
 
 - Linked git worktrees (such as Orca workspaces under `~/orca/workspaces/`)
   resolve cleanly to the main clone's `.beads/` store even when no `.beads/`

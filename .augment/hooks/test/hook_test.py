@@ -1086,52 +1086,46 @@ class TestGuardHook(HookTestBase):
         'bd edit --remote="$rem" --help',
     ]
 
-    def test_auggie_blocks_interactive_bd_edit(self) -> None:
-        for cmd in self.BLOCKED_COMMANDS:
+    def _assert_auggie_guard_blocks(
+        self,
+        commands: list[str],
+        *expected_substrings: str,
+        forbid_substrings: tuple[str, ...] = (),
+    ) -> None:
+        for cmd in commands:
             with self.subTest(cmd=cmd):
                 res = self.run_hook(
                     GUARD_SH,
                     payload={"tool_name": "bash", "tool_input": {"command": cmd}},
                 )
                 self.assertEqual(res.returncode, 2, f"expected exit 2 for: {cmd}")
-                self.assertIn("bd update", res.stderr)
+                for expected in expected_substrings:
+                    self.assertIn(expected, res.stderr)
+                for forbidden in forbid_substrings:
+                    self.assertNotIn(forbidden, res.stderr)
                 self.assertEqual(res.stdout, "")
+
+    def test_auggie_blocks_interactive_bd_edit(self) -> None:
+        self._assert_auggie_guard_blocks(self.BLOCKED_COMMANDS, "bd update")
 
     def test_auggie_blocks_unconsented_migrations(self) -> None:
-        for cmd in self.BLOCKED_MIGRATE_COMMANDS:
-            with self.subTest(cmd=cmd):
-                res = self.run_hook(
-                    GUARD_SH,
-                    payload={"tool_name": "bash", "tool_input": {"command": cmd}},
-                )
-                self.assertEqual(res.returncode, 2, f"expected exit 2 for: {cmd}")
-                self.assertIn("operator consent", res.stderr)
-                self.assertIn("back up", res.stderr)
-                self.assertEqual(res.stdout, "")
+        self._assert_auggie_guard_blocks(
+            self.BLOCKED_MIGRATE_COMMANDS, "operator consent", "back up"
+        )
 
     def test_auggie_blocks_ambiguous_bd_flag_expansions(self) -> None:
-        for cmd in self.BLOCKED_AMBIGUOUS_FLAG_COMMANDS:
-            with self.subTest(cmd=cmd):
-                res = self.run_hook(
-                    GUARD_SH,
-                    payload={"tool_name": "bash", "tool_input": {"command": cmd}},
-                )
-                self.assertEqual(res.returncode, 2, f"expected exit 2 for: {cmd}")
-                self.assertIn("Quote the flag value", res.stderr)
-                self.assertNotIn("back up", res.stderr)
-                self.assertEqual(res.stdout, "")
+        self._assert_auggie_guard_blocks(
+            self.BLOCKED_AMBIGUOUS_FLAG_COMMANDS,
+            "Quote the flag value",
+            forbid_substrings=("back up",),
+        )
 
     def test_auggie_blocks_grouped_value_flag_commands(self) -> None:
-        for cmd in self.BLOCKED_GROUPED_VALUE_FLAG_COMMANDS:
-            with self.subTest(cmd=cmd):
-                res = self.run_hook(
-                    GUARD_SH,
-                    payload={"tool_name": "bash", "tool_input": {"command": cmd}},
-                )
-                self.assertEqual(res.returncode, 2, f"expected exit 2 for: {cmd}")
-                self.assertIn("Split the short-flag cluster", res.stderr)
-                self.assertNotIn("back up", res.stderr)
-                self.assertEqual(res.stdout, "")
+        self._assert_auggie_guard_blocks(
+            self.BLOCKED_GROUPED_VALUE_FLAG_COMMANDS,
+            "Split the short-flag cluster",
+            forbid_substrings=("back up",),
+        )
 
     def test_auggie_allows_safe_commands(self) -> None:
         for cmd in self.ALLOWED_COMMANDS:
@@ -1145,60 +1139,23 @@ class TestGuardHook(HookTestBase):
                 self.assertEqual(res.stderr, "")
 
     def test_antigravity_denies_with_json_and_emits_empty_on_allow(self) -> None:
-        res_deny = self.run_hook(
-            GUARD_SH,
-            args=["--agent", "antigravity"],
-            payload={"toolCall": {"name": "run_command", "args": {"CommandLine": "bd edit abh-42"}}},
-        )
-        self.assertEqual(res_deny.returncode, 0)
-        data = json.loads(res_deny.stdout)
-        self.assertEqual(data["decision"], "deny")
-        self.assertIn("bd update", data["reason"])
-
-        res_deny_migrate = self.run_hook(
-            GUARD_SH,
-            args=["--agent", "antigravity"],
-            payload={"toolCall": {"name": "run_command", "args": {"CommandLine": "bd migrate schema"}}},
-        )
-        self.assertEqual(res_deny_migrate.returncode, 0)
-        data_migrate = json.loads(res_deny_migrate.stdout)
-        self.assertEqual(data_migrate["decision"], "deny")
-        self.assertIn("operator consent", data_migrate["reason"])
-
-        res_deny_env = self.run_hook(
-            GUARD_SH,
-            args=["--agent", "antigravity"],
-            payload={
-                "toolCall": {
-                    "name": "run_command",
-                    "args": {"CommandLine": "BD_ALLOW_MIGRATE=1 bd status"},
-                }
-            },
-        )
-        self.assertEqual(res_deny_env.returncode, 0)
-        data_env = json.loads(res_deny_env.stdout)
-        self.assertEqual(data_env["decision"], "deny")
-        self.assertIn("operator consent", data_env["reason"])
-
-        res_deny_flag = self.run_hook(
-            GUARD_SH,
-            args=["--agent", "antigravity"],
-            payload={"toolCall": {"name": "run_command", "args": {"CommandLine": "bd -C $dir status"}}},
-        )
-        self.assertEqual(res_deny_flag.returncode, 0)
-        data_flag = json.loads(res_deny_flag.stdout)
-        self.assertEqual(data_flag["decision"], "deny")
-        self.assertIn("Quote the flag value", data_flag["reason"])
-
-        res_deny_grouped = self.run_hook(
-            GUARD_SH,
-            args=["--agent", "antigravity"],
-            payload={"toolCall": {"name": "run_command", "args": {"CommandLine": 'bd -qR "$rem" status'}}},
-        )
-        self.assertEqual(res_deny_grouped.returncode, 0)
-        data_grouped = json.loads(res_deny_grouped.stdout)
-        self.assertEqual(data_grouped["decision"], "deny")
-        self.assertIn("Split the short-flag cluster", data_grouped["reason"])
+        for cmd, expected in (
+            ("bd edit abh-42", "bd update"),
+            ("bd migrate schema", "operator consent"),
+            ("BD_ALLOW_MIGRATE=1 bd status", "operator consent"),
+            ("bd -C $dir status", "Quote the flag value"),
+            ('bd -qR "$rem" status', "Split the short-flag cluster"),
+        ):
+            with self.subTest(cmd=cmd):
+                res_deny = self.run_hook(
+                    GUARD_SH,
+                    args=["--agent", "antigravity"],
+                    payload={"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                )
+                self.assertEqual(res_deny.returncode, 0)
+                data = json.loads(res_deny.stdout)
+                self.assertEqual(data["decision"], "deny")
+                self.assertIn(expected, data["reason"])
 
         # Critical: allow MUST emit empty stdout, NOT `{"decision": "allow"}`!
         res_allow = self.run_hook(

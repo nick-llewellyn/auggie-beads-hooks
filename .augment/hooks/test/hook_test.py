@@ -691,6 +691,7 @@ class TestGuardHook(HookTestBase):
         "bd --help --help=false edit abh-1",
         "bd -hh=false edit abh-1",
         'bd edit --help "$flag" abh-1',
+        "bd edit --help=$opt --help abh-1",
     ]
 
     BLOCKED_AMBIGUOUS_FLAG_COMMANDS = [
@@ -709,6 +710,8 @@ class TestGuardHook(HookTestBase):
         "bd --remote={personal,edit} abh-1",
         "bd --force=$x",
         "bd --force={1,migrate}",
+        "bd --help=$opt",
+        "bd --help={false,migrate,schema}",
         'bd -R "$@" abh-1',
         'bd -R "${remotes[@]}" abh-1',
         'bd -R "${!ref}" abh-1',
@@ -910,6 +913,10 @@ class TestGuardHook(HookTestBase):
         'bd migrate --help schema "$flag"',
         'bd --help "$flag" edit abh-1',
         'bd "$opt" --help edit abh-1',
+        "bd {migrate,schema,--actor} --help",
+        "bd $sub --help",
+        "bd migrate --help=$opt",
+        "bd migrate --help=$opt --help",
         # Cobra's 2-char routing rule leaves words after grouped value clusters eligible as subcommands
         "bd -qR migrate schema personal",
         'bd -qC "$dir" migrate schema',

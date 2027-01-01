@@ -1159,6 +1159,8 @@ def _has_help_flag(args: list[Token]) -> bool:
             break
         help_val = _parse_help_long_flag(tok.text)
         if help_val is not None:
+            if _token_can_change_argc(tok):
+                return False
             help_enabled = help_val
             k += 1
             continue
@@ -1211,7 +1213,11 @@ def _eval_bd_migrate_pflag(
         if not after_dd:
             help_val = _parse_help_long_flag(tok.text)
             if help_val is not None:
-                help_enabled = help_val
+                if _token_can_change_argc(tok):
+                    saw_unresolved = True
+                    saw_unresolved_before_dd = True
+                else:
+                    help_enabled = help_val
                 k += 1
                 continue
             if tok.text == "--force":
@@ -1372,7 +1378,12 @@ def _check_bd_invocation(
         if tok.text == "--":
             idx += 1
             break
-        if _parse_help_long_flag(tok.text) is not None or tok.text == "--force":
+        if _parse_help_long_flag(tok.text) is not None:
+            if (is_known_bd or can_be_bd_glob) and _token_can_change_argc(tok):
+                return BD_AMBIGUOUS_FLAG_BLOCK_MESSAGE
+            idx += 1
+            continue
+        if tok.text == "--force":
             idx += 1
             continue
         if tok.text.startswith("--force="):
@@ -1443,9 +1454,11 @@ def _check_bd_invocation(
 
     if (is_known_bd or can_be_bd_glob) and _token_is_unresolved(subcmd_tok):
         # An unresolved subcommand token could disable an earlier `--help` (via `--help=false`)
-        # or consume a following `--help` (via `--actor`), so only trust a lone trailing help flag.
+        # or consume a following `--help` (via `--actor`), so only trust a lone trailing help flag
+        # when the unresolved token has fixed single-argument arity.
         if (
             not via_grouped_cluster
+            and not _token_can_change_argc(subcmd_tok)
             and idx + 1 < n
             and len(args) == idx + 2
             and _has_help_flag(args[idx + 1 :])
